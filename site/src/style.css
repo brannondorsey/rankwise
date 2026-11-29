@@ -92,7 +92,7 @@ canvas { display: block; }
     radial-gradient(120% 80% at 50% 30%, rgba(4,6,10,0) 50%, rgba(4,6,10,0.6) 100%);
 }
 .hero-copy {
-  position: absolute; left: 0; right: 0; bottom: max(28px, env(safe-area-inset-bottom));
+  position: absolute; left: 0; right: 0; bottom: max(48px, calc(env(safe-area-inset-bottom) + 20px));
   pointer-events: none; will-change: opacity, transform;
 }
 .hero-copy > * { pointer-events: auto; }
@@ -454,7 +454,7 @@ pre.code .t { color: #4f8dff; }
   .panel { padding: 20px; gap: 16px; }
   .wx-demo { grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr); gap: 20px; align-items: start; }
   .viewport.wx { aspect-ratio: 4 / 3; }
-  .hero-copy { bottom: 64px; }
+  .hero-copy { bottom: 104px; }
   .scroll-cue { display: block; }
   .net-demo { padding: 24px; }
   .race-card, .sweep-card { padding: 24px; }
