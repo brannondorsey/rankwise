@@ -7,6 +7,8 @@ output unless stated.
 
 ## Ranking
 
+<img src="img/speedups.png" alt="End-to-end speedup per project in ranking order" width="100%">
+
 Scores are 1–5. **Impact** is how much a real workload of that project gets faster
 end to end (not how fast the kernel gets). **Ease** is the size of the change. **Merge** is how
 likely the maintainers are to take it. All three assume rankwise is on PyPI, conda-forge,
