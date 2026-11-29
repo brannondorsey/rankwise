@@ -83,6 +83,9 @@ pub(crate) struct Job {
     pub outs: Vec<(usize, DType)>,
     pub mask: Option<(Vec<usize>, DType)>,
     pub missing: Missing,
+    /// uint16 `nodata` of input widened to a float sort dtype (normalization): staging turns
+    /// it into NaN before `x * scale + offset` can make it look like data.
+    pub stage_nodata: Option<u16>,
     pub norm: Option<(Vec<f64>, Vec<f64>)>,
     pub kern: Kern,
     pub net_fast: NetPlan,
@@ -142,7 +145,9 @@ pub(crate) unsafe fn put(o: &OutRow, p: usize, vals: &[f64; MAXL], lanes: usize)
         DType::U16 => w!(u16, |x: f64| x as u16),
         DType::I32 => w!(i32, |x: f64| x as i32),
         DType::I64 => w!(i64, |x: f64| x as i64),
-        DType::Bool | DType::U8 => w!(u8, |x: f64| (x != 0.0) as u8),
+        // uint8 holds values (a caller's `out`, reject counts); only bool is a truth value
+        DType::U8 => w!(u8, |x: f64| x as u8),
+        DType::Bool => w!(u8, |x: f64| (x != 0.0) as u8),
     }
 }
 
@@ -384,11 +389,14 @@ fn np_mid<E: Element>(a: E, b: E) -> f64 {
     }
 }
 
-/// The value written for "no valid data" in an output of the sort dtype.
+/// The value written for "no valid data" in an output of dtype `out`: the `nodata` value for
+/// integer data (in every output when the sort dtype is integer; in integer outputs when
+/// normalization widened it to float), NaN otherwise.
 #[inline(always)]
-fn fill_value(job: &Job) -> f64 {
-    match job.missing {
-        Missing::NoData(v) if !job.sdt.is_float() => v as f64,
+fn fill_value(job: &Job, out: DType) -> f64 {
+    match (job.missing, job.stage_nodata) {
+        (Missing::NoData(v), _) if !job.sdt.is_float() => v as f64,
+        (_, Some(v)) if !out.is_float() => v as f64,
         _ => f64::NAN,
     }
 }
@@ -688,6 +696,18 @@ unsafe fn stage<S: Vector>(
         DType::U16 => go!(u16),
         _ => unreachable!(),
     }
+    if let Some(v) = job.stage_nodata {
+        // Every uint16 value is exact in the float sort dtype, so equality finds the marker.
+        let (nd, nan) = (S::E::from_f64(v as f64), S::E::from_f64(f64::NAN));
+        for k in 0..n {
+            let row = tp.add(k * ts);
+            for p in 0..cnt {
+                if *row.add(p) == nd {
+                    *row.add(p) = nan;
+                }
+            }
+        }
+    }
 }
 
 /// min / max / range / argmin / argmax: one pass over the frames, no network.
@@ -758,7 +778,7 @@ unsafe fn streaming<S: Vector, K: MissK, const NORM: bool>(
             lanes_f64(r, &mut vals);
             let bad = if omit { seen_valid.bits() ^ lane_bits(S::L) } else { seen_missing.bits() };
             if bad != 0 {
-                let f = fill_value(job);
+                let f = fill_value(job, outs[0].dtype);
                 for (i, v) in vals.iter_mut().enumerate().take(lanes) {
                     if (bad >> i) & 1 == 1 {
                         *v = f;
@@ -835,11 +855,11 @@ unsafe fn epilogue<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, blk
     let ms = lanes_usize(blk.m);
     match &job.kern {
         Kern::Select { ranks } => {
-            let fill = fill_value(job);
             for (j, &r) in ranks.iter().enumerate() {
                 if !blk.any_missing && put_vec(&blk.outs[j], blk.p, *blk.buf.add(r), lanes) {
                     continue;
                 }
+                let fill = fill_value(job, blk.outs[j].dtype);
                 lanes_f64(*blk.buf.add(r), &mut vals);
                 if blk.any_missing {
                     for i in 0..lanes {

@@ -327,6 +327,8 @@ pub(crate) fn plan(stack: &RawStack, op: &Op, outs: &[RawOut], mask: Option<&Raw
         outs: outs.iter().map(|o| (o.ptr as usize, o.dtype)).collect(),
         mask: mask.map(|m| (m.frames.iter().map(|&p| p as usize).collect(), m.dtype)),
         missing,
+        // widened uint16 (normalization) loses the marker in `missing`; staging keeps it
+        stage_nodata: if in_dtype == DType::U16 && sdt != DType::U16 { opts.nodata.map(|v| v as u16) } else { None },
         norm,
         kern,
         net_fast,
