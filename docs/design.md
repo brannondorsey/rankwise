@@ -168,8 +168,10 @@ the one chosen, and `RANKWISE_TILE_BYTES` sets the tile size, for measuring othe
 
 Everything is validated before a kernel runs. Rust returns `rankwise::Result`, C returns
 `rw_status` (with `catch_unwind` at every entry point, so no panic crosses the FFI), Python
-raises `ValueError` / `TypeError`. Lanes that end up with no valid values produce NaN (floats),
-the `nodata` value (integer outputs) or −1 (arg-variants), and Python warns like NumPy.
+raises `ValueError` / `TypeError`. Lanes that end up with no valid values produce −1 for the
+arg-variants and NaN otherwise (0 when cast into an integer output), except that select, min,
+max and ptp of uint16 data with `nodata` write the `nodata` value (into float outputs too, unless
+normalization made the stack float). Python warns like NumPy.
 
 ## Design log: provenance
 

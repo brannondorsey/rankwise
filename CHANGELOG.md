@@ -35,7 +35,7 @@ First release of the production library, rebuilt from the `lanestat-proto` proto
   `init({ backend })` expose and override the choice. Identical to NumPy, SciPy and astropy on
   every backend in Node, Bun, Deno and Chromium; the install flow is tested against a local npm
   registry. Examples for Node, Bun, worker threads and the browser.
-* **Verification.** 1,175-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
+* **Verification.** 1,178-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
   astropy 8.0.2 on every ISA; exhaustive 0-1 principle tests; black-box checks against
   Siril 1.2.1; real-data checks on CCD calibration frames against astropy, ccdproc and Siril,
   real Landsat scenes and real NOAA GEFS forecasts.
