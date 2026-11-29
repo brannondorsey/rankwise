@@ -55,7 +55,7 @@ if "astro" in WHAT:
 
     # Crop at native resolution where five trails, the airplane and the meteor cross the nebula.
     # Linear electrons are stored as 8-bit codes: linear up to X1 (7 e- per code around the sky),
-    # logarithmic above it up to MAX. site-v2 and examples/js/browser invert this before stacking;
+    # logarithmic above it up to MAX. examples/js/browser inverts this before stacking;
     # the lanes demo reads its codes.
     X1, C1, MAX = 1200.0, 170.0, 60000.0
     Y0, X0, S = 140, 820, 384
