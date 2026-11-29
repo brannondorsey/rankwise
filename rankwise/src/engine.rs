@@ -196,11 +196,14 @@ fn np_mid<E: Element>(a: E, b: E) -> f64 {
     }
 }
 
-/// The value written for "no valid data" in an output of the sort dtype.
+/// The value written for "no valid data" in an output of dtype `out`: the `nodata` value for
+/// integer data (in every output when the sort dtype is integer; in integer outputs when
+/// normalization widened it to float), NaN otherwise.
 #[inline(always)]
-fn fill_value(job: &Job) -> f64 {
-    match job.missing {
-        Missing::NoData(v) if !job.sdt.is_float() => v as f64,
+fn fill_value(job: &Job, out: DType) -> f64 {
+    match (job.missing, job.stage_nodata) {
+        (Missing::NoData(v), _) if !job.sdt.is_float() => v as f64,
+        (_, Some(v)) if !out.is_float() => v as f64,
         _ => f64::NAN,
     }
 }
@@ -575,7 +578,7 @@ unsafe fn streaming<S: Vector>(
             lanes_f64(r, &mut vals);
             let bad = if omit { seen_valid.bits() ^ lane_bits(S::L) } else { seen_missing.bits() };
             if bad != 0 {
-                let f = fill_value(job);
+                let f = fill_value(job, outs[0].dtype);
                 for (i, v) in vals.iter_mut().enumerate().take(lanes) {
                     if (bad >> i) & 1 == 1 {
                         *v = f;
@@ -652,8 +655,8 @@ unsafe fn epilogue<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, blk
     let ms = lanes_usize(blk.m);
     match &job.kern {
         Kern::Select { ranks } => {
-            let fill = fill_value(job);
             for (j, &r) in ranks.iter().enumerate() {
+                let fill = fill_value(job, blk.outs[j].dtype);
                 lanes_f64(*blk.buf.add(r), &mut vals);
                 if blk.any_missing {
                     for i in 0..lanes {

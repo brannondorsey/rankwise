@@ -334,13 +334,18 @@ test("arrays in WebAssembly memory stay correct when the call itself grows memor
     sameArray(out.array, want);
   }
   {
-    // uint16 frames in place, a Uint8Array out in memory (narrowed by a copy)
+    // uint16 frames in place, a Uint8ClampedArray out in memory (another view type: copied into)
     const rw = await freshWasm();
     const stack = fill(rw.alloc("uint16", n * npix));
     stack.array.forEach((v, i, a) => (a[i] = v % 256));
     const want = ref.max(Uint16Array.from(stack.array), { shape: [n, npix], out: new Uint8Array(npix) });
     const out = rw.alloc("uint8", npix);
-    growing(rw, () => rw.max(stack.array, { shape: [n, npix], out: out.array }));
+    const view = new Uint8ClampedArray(rw.memory.buffer, out.ptr, npix);
+    growing(rw, () => rw.max(stack.array, { shape: [n, npix], out: view }));
+    sameArray(out.array, want);
+    // a Uint8Array out in memory is written in place
+    out.array.fill(0);
+    rw.max(stack.array, { shape: [n, npix], out: out.array });
     sameArray(out.array, want);
   }
 });
@@ -437,15 +442,31 @@ shared("weights, normalization and the rejection map on frame lists", async (rw)
 });
 
 shared("uint16 nodata survives normalization (it used to be averaged in as data)", async (rw) => {
-  const u = [100, 110, 120, 130, 0].map((v) => Uint16Array.from({ length: 40 }, (_, i) => (i % 7 === 0 && v ? 0 : v)));
-  const scale = [1, 1, 1, 1, 2];
+  // frame 4 is all nodata; the others miss every 7th pixel. The reference is the same stack
+  // as float32 with NaN where the nodata values are.
+  const u = [100, 110, 120, 130, 0].map((v, k) => Uint16Array.from({ length: 40 }, (_, i) => (i % 7 === 0 || !v ? 0 : v + ((i * (k + 3)) % 9))));
+  const f = u.map((fr) => Float32Array.from(fr, (x) => (x === 0 ? NaN : x)));
+  const scale = [1.5, 0.75, 2, 1.25, 3];
+  const offset = [3, -2, 0.5, 1, 5];
   for (const method of ["none", "sigma"]) {
-    const plain = rw.clipCombine(u, { method, nodata: 0, mask: true });
-    const norm = rw.clipCombine(u, { method, nodata: 0, scale, offset: [0, 0, 0, 0, 5], mask: true });
-    assert.deepEqual(norm.value, plain.value, method);
-    assert.deepEqual(norm.mask, plain.mask, method);
-    assert.ok(norm.mask[4].every((m) => m === 1), method);
+    const got = rw.clipCombine(u, { method, sigma: 1.5, nodata: 0, scale, offset, mask: true, returnCounts: true });
+    const want = rw.clipCombine(f, { method, sigma: 1.5, scale, offset, mask: true, returnCounts: true });
+    assert.deepEqual(got.value, want.value, method);
+    assert.deepEqual(got.mask, want.mask, method);
+    assert.deepEqual([got.low, got.high], [want.low, want.high], method);
+    assert.ok(got.mask[4].every((m) => m === 1), method);
+    assert.ok(got.value.every((v, i) => (i % 7 === 0) === Number.isNaN(v)), method);
   }
+});
+
+shared("uint8 outs hold values: out-of-range results saturate, as in the Python binding", async (rw) => {
+  const x = [Float32Array.from([-3, 300, 2.7, 255.5]), Float32Array.from([-4, 299, 2.2, 255.5])];
+  const out = new Uint8Array(4);
+  rw.max(x, { out });
+  assert.deepEqual(out, Uint8Array.from([0, 255, 2, 255]));
+  const clamped = new Uint8ClampedArray(4);
+  rw.min(x, { out: clamped });
+  assert.deepEqual(clamped, Uint8ClampedArray.from([0, 255, 2, 255]));
 });
 
 shared("setIsa, describe and networkSize", async (rw) => {

@@ -477,42 +477,75 @@ fn skewed_reads_normalize_and_nodata() {
 }
 
 /// uint16 `nodata` still marks missing values when normalization widens the stack to float32
-/// (it used to be dropped there, so the marker was averaged in as data).
+/// (it used to be dropped there, so the marker was averaged in as data), on every read path,
+/// with threads, and with the `nodata` value as the fill of integer outputs.
 #[test]
 fn normalized_u16_keeps_nodata() {
-    let (n, npix) = (13, 300);
+    // more than 4096 pixels per worker so `threads` splits the row; pixel 0 is all nodata
+    let (n, npix, nd) = (13, 9001, 7u16);
     let mut r = Rng(17);
     let u: Vec<Vec<u16>> = (0..n)
-        .map(|_| (0..npix).map(|_| if r.f() < 0.3 { 0 } else { 100 + (r.next() % 50) as u16 }).collect())
+        .map(|_| (0..npix).map(|p| if p == 0 || r.f() < 0.3 { nd } else { 100 + (r.next() % 50) as u16 }).collect())
         .collect();
     let views: Vec<&[u16]> = u.iter().map(|v| v.as_slice()).collect();
     let scale: Vec<f64> = (0..n).map(|k| 1.0 + k as f64 / 8.0).collect();
     let offset: Vec<f64> = (0..n).map(|k| k as f64 - 6.0).collect();
+    let mut want_mean = vec![f32::NAN; npix];
+    let mut want_med = vec![f32::NAN; npix];
+    let mut want_max = vec![f32::NAN; npix];
+    for p in 0..npix {
+        let mut v: Vec<f32> =
+            (0..n).filter(|&k| u[k][p] != nd).map(|k| u[k][p] as f32 * scale[k] as f32 + offset[k] as f32).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let m = v.len();
+        if m > 0 {
+            // at most 13 float32 values: their float64 sum is exact in any order
+            want_mean[p] = (v.iter().map(|&x| x as f64).sum::<f64>() / m as f64) as f32;
+            want_med[p] = (v[(m - 1) / 2] + v[m / 2]) * 0.5;
+            want_max[p] = v[m - 1];
+        }
+    }
+    assert!(want_mean[0].is_nan());
     for &isa in &isas() {
-        let opts = Options {
-            isa: Some(isa),
-            nodata: Some(0.0),
-            normalize: Some(Normalize { scale: Some(scale.clone()), offset: Some(offset.clone()) }),
-            ..Default::default()
-        };
-        let mut mean = vec![0f32; npix];
-        let mut med = vec![0f32; npix];
-        reduce_frames(&views, &Op::Clip(Clip::none()), &mut [Out::F32(&mut mean), Out::None, Out::None], None, &opts)
-            .unwrap();
-        reduce_frames(&views, &Op::Median, &mut [Out::F32(&mut med)], None, &opts).unwrap();
-        for p in 0..npix {
-            let mut v: Vec<f32> =
-                (0..n).filter(|&k| u[k][p] != 0).map(|k| u[k][p] as f32 * scale[k] as f32 + offset[k] as f32).collect();
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let m = v.len();
-            let want_mean = if m == 0 { f64::NAN } else { v.iter().map(|&x| x as f64).sum::<f64>() / m as f64 };
-            let want_med = if m == 0 { f32::NAN } else { (v[(m - 1) / 2] + v[m / 2]) * 0.5 };
-            assert!(
-                ((mean[p] as f64) - want_mean).abs() <= 1e-4 * want_mean.abs() || (mean[p].is_nan() && m == 0),
-                "{isa} clip mean at {p}: {} vs {want_mean}",
-                mean[p]
-            );
-            assert!(same(med[p] as f64, want_med as f64), "{isa} median at {p}: {} vs {want_med}", med[p]);
+        for staging in [Staging::Auto, Staging::Never, Staging::Always, Staging::Skew] {
+            for threads in [1, 3] {
+                let opts = Options {
+                    isa: Some(isa),
+                    staging,
+                    threads,
+                    nodata: Some(nd as f64),
+                    normalize: Some(Normalize { scale: Some(scale.clone()), offset: Some(offset.clone()) }),
+                    ..Default::default()
+                };
+                let mut mean = vec![0f32; npix];
+                let mut med = vec![0f32; npix];
+                let mut max = vec![0f32; npix];
+                let mut max16 = vec![0u16; npix];
+                let none = Clip::none();
+                reduce_frames(&views, &Op::Clip(none), &mut [Out::F32(&mut mean), Out::None, Out::None], None, &opts)
+                    .unwrap();
+                reduce_frames(&views, &Op::Median, &mut [Out::F32(&mut med)], None, &opts).unwrap();
+                reduce_frames(&views, &Op::Max, &mut [Out::F32(&mut max)], None, &opts).unwrap();
+                reduce_frames(&views, &Op::Max, &mut [Out::U16(&mut max16)], None, &opts).unwrap();
+                let at = format!("{isa} {staging:?} threads={threads}");
+                for p in 0..npix {
+                    assert!(
+                        same(mean[p] as f64, want_mean[p] as f64),
+                        "{at} clip mean at {p}: {} vs {}",
+                        mean[p],
+                        want_mean[p]
+                    );
+                    assert!(
+                        same(med[p] as f64, want_med[p] as f64),
+                        "{at} median at {p}: {} vs {}",
+                        med[p],
+                        want_med[p]
+                    );
+                    assert!(same(max[p] as f64, want_max[p] as f64), "{at} max at {p}: {} vs {}", max[p], want_max[p]);
+                }
+                // an integer output of a pixel with no valid values holds the nodata value
+                assert_eq!(max16[0], nd, "{at} uint16 fill");
+            }
         }
     }
 }

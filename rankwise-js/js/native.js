@@ -91,7 +91,7 @@ export class NativeEngine {
       if (result) {
         let target = result;
         if (!(target instanceof kdt.ctor)) {
-          // the kernel writes uint16 where the caller asked for uint8 values
+          // another view type for the same dtype (Uint8ClampedArray): write a temporary, then copy
           target = new kdt.ctor(result.length);
           narrow.push([result, target]);
         }

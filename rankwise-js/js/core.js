@@ -266,9 +266,8 @@ export class Rankwise {
    * Returns { values: (TypedArray | null)[], mask }.
    */
   #run(s, op, outs, opts, mask = null, keep = undefined) {
-    // The kernel's uint8 output is boolean; uint8 values (min/max/select of uint8 input into a
-    // Uint8Array `out`) are computed as uint16 and narrowed by the engine.
-    const kdt = outs.map((o) => DTYPES[o.dtype === "uint8" ? "uint16" : o.dtype]);
+    // uint8 outputs hold values, cast as the Python binding casts them (saturating)
+    const kdt = outs.map((o) => DTYPES[o.dtype]);
     const results = outs.map((o) => {
       if (o.none) return null;
       if (o.out) {
