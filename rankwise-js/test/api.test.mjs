@@ -436,6 +436,18 @@ shared("weights, normalization and the rejection map on frame lists", async (rw)
   }
 });
 
+shared("uint16 nodata survives normalization (it used to be averaged in as data)", async (rw) => {
+  const u = [100, 110, 120, 130, 0].map((v) => Uint16Array.from({ length: 40 }, (_, i) => (i % 7 === 0 && v ? 0 : v)));
+  const scale = [1, 1, 1, 1, 2];
+  for (const method of ["none", "sigma"]) {
+    const plain = rw.clipCombine(u, { method, nodata: 0, mask: true });
+    const norm = rw.clipCombine(u, { method, nodata: 0, scale, offset: [0, 0, 0, 0, 5], mask: true });
+    assert.deepEqual(norm.value, plain.value, method);
+    assert.deepEqual(norm.mask, plain.mask, method);
+    assert.ok(norm.mask[4].every((m) => m === 1), method);
+  }
+});
+
 shared("setIsa, describe and networkSize", async (rw) => {
   const x = frames(31, 1000, (k, i) => (k * 31 + i) % 97);
   rw.setIsa("scalar");

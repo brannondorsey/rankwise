@@ -80,6 +80,9 @@ pub(crate) struct Job {
     pub outs: Vec<(usize, DType)>,
     pub mask: Option<(Vec<usize>, DType)>,
     pub missing: Missing,
+    /// uint16 `nodata` of input widened to a float sort dtype (normalization): staging turns
+    /// it into NaN before `x * scale + offset` can make it look like data.
+    pub stage_nodata: Option<u16>,
     pub norm: Option<(Vec<f64>, Vec<f64>)>,
     pub kern: Kern,
     pub net_fast: NetPlan,
@@ -139,7 +142,9 @@ pub(crate) unsafe fn put(o: &OutRow, p: usize, vals: &[f64; MAXL], lanes: usize)
         DType::U16 => w!(u16, |x: f64| x as u16),
         DType::I32 => w!(i32, |x: f64| x as i32),
         DType::I64 => w!(i64, |x: f64| x as i64),
-        DType::Bool | DType::U8 => w!(u8, |x: f64| (x != 0.0) as u8),
+        // uint8 holds values (a caller's `out`, reject counts); only bool is a truth value
+        DType::U8 => w!(u8, |x: f64| x as u8),
+        DType::Bool => w!(u8, |x: f64| (x != 0.0) as u8),
     }
 }
 
@@ -490,6 +495,18 @@ unsafe fn stage<S: Vector>(
         DType::F64 => go!(f64),
         DType::U16 => go!(u16),
         _ => unreachable!(),
+    }
+    if let Some(v) = job.stage_nodata {
+        // Every uint16 value is exact in the float sort dtype, so equality finds the marker.
+        let (nd, nan) = (S::E::from_f64(v as f64), S::E::from_f64(f64::NAN));
+        for k in 0..n {
+            let row = tp.add(k * ts);
+            for p in 0..cnt {
+                if *row.add(p) == nd {
+                    *row.add(p) = nan;
+                }
+            }
+        }
     }
 }
 

@@ -476,6 +476,47 @@ fn skewed_reads_normalize_and_nodata() {
     }
 }
 
+/// uint16 `nodata` still marks missing values when normalization widens the stack to float32
+/// (it used to be dropped there, so the marker was averaged in as data).
+#[test]
+fn normalized_u16_keeps_nodata() {
+    let (n, npix) = (13, 300);
+    let mut r = Rng(17);
+    let u: Vec<Vec<u16>> = (0..n)
+        .map(|_| (0..npix).map(|_| if r.f() < 0.3 { 0 } else { 100 + (r.next() % 50) as u16 }).collect())
+        .collect();
+    let views: Vec<&[u16]> = u.iter().map(|v| v.as_slice()).collect();
+    let scale: Vec<f64> = (0..n).map(|k| 1.0 + k as f64 / 8.0).collect();
+    let offset: Vec<f64> = (0..n).map(|k| k as f64 - 6.0).collect();
+    for &isa in &isas() {
+        let opts = Options {
+            isa: Some(isa),
+            nodata: Some(0.0),
+            normalize: Some(Normalize { scale: Some(scale.clone()), offset: Some(offset.clone()) }),
+            ..Default::default()
+        };
+        let mut mean = vec![0f32; npix];
+        let mut med = vec![0f32; npix];
+        reduce_frames(&views, &Op::Clip(Clip::none()), &mut [Out::F32(&mut mean), Out::None, Out::None], None, &opts)
+            .unwrap();
+        reduce_frames(&views, &Op::Median, &mut [Out::F32(&mut med)], None, &opts).unwrap();
+        for p in 0..npix {
+            let mut v: Vec<f32> =
+                (0..n).filter(|&k| u[k][p] != 0).map(|k| u[k][p] as f32 * scale[k] as f32 + offset[k] as f32).collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let m = v.len();
+            let want_mean = if m == 0 { f64::NAN } else { v.iter().map(|&x| x as f64).sum::<f64>() / m as f64 };
+            let want_med = if m == 0 { f32::NAN } else { (v[(m - 1) / 2] + v[m / 2]) * 0.5 };
+            assert!(
+                ((mean[p] as f64) - want_mean).abs() <= 1e-4 * want_mean.abs() || (mean[p].is_nan() && m == 0),
+                "{isa} clip mean at {p}: {} vs {want_mean}",
+                mean[p]
+            );
+            assert!(same(med[p] as f64, want_med as f64), "{isa} median at {p}: {} vs {want_med}", med[p]);
+        }
+    }
+}
+
 /// Every alignment of the frames (head blocks of every length) and of the tile.
 #[test]
 fn misaligned_frames_agree() {
