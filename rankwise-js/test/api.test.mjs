@@ -343,9 +343,11 @@ test("arrays in WebAssembly memory stay correct when the call itself grows memor
     const view = new Uint8ClampedArray(rw.memory.buffer, out.ptr, npix);
     growing(rw, () => rw.max(stack.array, { shape: [n, npix], out: view }));
     sameArray(out.array, want);
-    // a Uint8Array out in memory is written in place
+    // a Uint8Array out in memory is written in place: no scratch for it, so no growth
     out.array.fill(0);
+    const heap = rw.memory.buffer;
     rw.max(stack.array, { shape: [n, npix], out: out.array });
+    assert.equal(rw.memory.buffer, heap, "an in-place uint8 out should not grow memory");
     sameArray(out.array, want);
   }
 });

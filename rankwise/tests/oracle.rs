@@ -477,11 +477,12 @@ fn skewed_reads_normalize_and_nodata() {
 }
 
 /// uint16 `nodata` still marks missing values when normalization widens the stack to float32
-/// (it used to be dropped there, so the marker was averaged in as data), on every read path,
-/// with threads, and with the `nodata` value as the fill of integer outputs.
+/// (it used to be dropped there, so the marker was averaged in as data), whatever `staging`
+/// asks for (widened input always stages), with threads, and with the `nodata` value as the fill
+/// of integer outputs.
 #[test]
 fn normalized_u16_keeps_nodata() {
-    // more than 4096 pixels per worker so `threads` splits the row; pixel 0 is all nodata
+    // more than 4096 pixels, so `threads` splits the row into units; pixel 0 is all nodata
     let (n, npix, nd) = (13, 9001, 7u16);
     let mut r = Rng(17);
     let u: Vec<Vec<u16>> = (0..n)
