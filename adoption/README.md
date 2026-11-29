@@ -64,6 +64,39 @@ dependency, so publishing comes first.
 * **Large windows.** Histogram methods win from radius ≈ 7 (imageproc). A real patch should
   keep both and switch between them.
 
+## All cores (4 vCPUs)
+
+<img src="img/cores.png" alt="End-to-end speedup on one core and on all four cores" width="100%">
+
+**Under full load, the kernel's speedup holds.** Running one copy per core at once
+(`python/contention.sh`), rankwise's median, sigma clip and uint16 nodata median ran 0.95–1.14×
+their single-copy time, which is within noise. NumPy's median slowed 1.08× and Bottleneck's
+1.24×. This VM has a lot of memory bandwidth per core, though. The median of 31 frames streams
+about 9 GB/s per core, so on a desktop with two DDR5 channels it would stop scaling at around
+8 cores. That figure is a calculation, not a measurement.
+
+**End to end, two things happen**, depending on whether the project already uses every core:
+
+* **The project is serial** (ccdproc, librosa, polars `arr.median`, image-js). rankwise's
+  `threads=` widens the kernel gap, but other serial work caps the end-to-end gain: FITS reads in
+  ccdproc, the STFT in librosa. ccdproc median goes from 14× to 15×, librosa from 8.7× to 9.6×,
+  and odc-algo on NumPy from 8.6× to 9.9×. When the median is all there is, the gain grows a lot:
+  polars horizontal median goes from 36× to 119×, image-js from 96× to 218×.
+* **The project already parallelizes** (OpenMP, dask, libvips/FFmpeg threads, a tile server).
+  Both sides scale, so the ratio stays put or shrinks where the remaining work scales worse than
+  the median did:
+  * ImageMagick: 10× → 4.6× (PPM), 4.4× → 2.1× (PNG).
+  * xclim `ensemble_percentiles` under dask: 26× → 4.3×. Dask's per-chunk overhead now
+    dominates the rankwise side.
+  * rio-tiler with 4 concurrent tile requests: 3.4× → 1.7× (1.4× against stock with the
+    double computation fixed).
+  * Holding up: odc-algo under dask 8.2×, libvips 16× (uchar) and 11× (float), FFmpeg 3–23×,
+    Siril still about 2× (estimated).
+
+**Effect on the ranking.** The order barely changes. ccdproc, librosa and odc-algo keep their
+gains. ImageMagick (2–5× with OpenMP) and rio-tiler (1.4–1.7× under load) are smaller wins than
+the single-core table suggests. xclim's ensemble gain falls to ~4× for dask users.
+
 ### C API gaps the PoCs ran into
 
 * **Only float32 for selection.** There is no `rw_select_ranks_u16` or u8 variant, so FFmpeg
@@ -94,8 +127,9 @@ before/after times and the identity check.
 | Siril | `python adoption/c/siril/blackbox.py` (needs `siril-cli`; black box, no Siril source read) |
 | Rust | `cd adoption/rust && cargo build --release && ./target/release/{ndarray_stats,imageproc_median,average_of_medians}` |
 | polars | `python adoption/rust/polars/probe.py` (polars' Rust kernels via its Python API; rankwise on a zero-copy view) |
+| All cores | `RW_THREADS=4` on any Python PoC (rankwise `threads=`); `--chunks 512` (odc) / `--chunks 30` (xclim) for dask; `--concurrent 4` (rio-tiler); `VIPS_CONCURRENCY=4` (libvips); `c/ffmpeg/bench_threads.sh` (FFmpeg built with `--enable-pthreads`); `c/siril/blackbox.py --threads 4`; `python/contention.sh` (kernel under full load). Raw output: `results/allcores.txt` |
 | JS | `node rankwise-js/scripts/build.mjs --all`, `cd adoption/js && npm install`, then `node {image-js-median,plot-window-median,arquero-rolling-median,danfo-median,sharp-median}.mjs` (`RANKWISE_BACKEND=wasm` for WebAssembly) |
 
-The FFmpeg builds were configured with `--disable-autodetect`, which also turns off threading,
-so only its single-thread numbers are valid. The Rust PoCs build rankwise without fat LTO,
+The single-thread FFmpeg builds were configured with `--disable-autodetect`, which also turns
+off threading; the all-cores builds add `--enable-pthreads`. The Rust PoCs build rankwise without fat LTO,
 and the JS addon was built with `--dev`. Both are a few percent slower than a release build.

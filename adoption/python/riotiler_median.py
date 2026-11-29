@@ -22,11 +22,13 @@ from rio_tiler.mosaic import mosaic_reader
 from rio_tiler.mosaic.methods.defaults import MedianMethod
 from rio_tiler.mosaic.methods.base import MosaicMethodBase
 import rankwise as rw
+THREADS = int(os.environ.get("RW_THREADS", "1"))  # rankwise threads per call; the stock libraries are single-threaded
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--assets", type=int, default=20)
 ap.add_argument("--size", type=int, default=1024)
 ap.add_argument("--tilesize", type=int, default=256)
+ap.add_argument("--concurrent", type=int, default=0, help="serve this many tile requests at once (thread pool, as TiTiler does)")
 args = ap.parse_args()
 
 
@@ -48,11 +50,11 @@ class RankwiseMedianMethod(MosaicMethodBase):
         else:
             frames = None
         if frames is not None:
-            med = rw.median(frames, axis=0, nodata=0)                    # float64, as np.ma.median
+            med = rw.median(frames, axis=0, nodata=0, threads=THREADS)                    # float64, as np.ma.median
             out = np.ma.masked_invalid(med)
         else:
             frames = [np.where(a.mask, np.nan, a.data.astype(np.float64)) for a in self.stack]
-            out = np.ma.masked_invalid(rw.nanmedian(frames))
+            out = np.ma.masked_invalid(rw.nanmedian(frames, threads=THREADS))
         if self.enforce_data_type:
             out = out.astype(dtype)
         return out
@@ -133,6 +135,29 @@ def timed_reduce_only(method, reps=5):
         dt = time.perf_counter() - t0
         best = dt if best is None or dt < best else best
     return best
+
+
+def throughput(method, n_requests=16, workers=4):
+    """Wall time for n_requests tiles served by a pool of `workers` threads; each request reads
+    its assets with rio-tiler's default 20 reader threads."""
+    def one(_):
+        return mosaic_reader(paths, reader, t.x, t.y, t.z, pixel_selection=method())[0]
+    with ThreadPoolExecutor(workers) as ex:
+        list(ex.map(one, range(workers)))                       # warm-up
+        t0 = time.perf_counter()
+        list(ex.map(one, range(n_requests)))
+        return time.perf_counter() - t0
+
+
+if args.concurrent:
+    n = 4 * args.concurrent
+    a = throughput(MedianMethod, n, args.concurrent)
+    c = throughput(CachedMedianMethod, n, args.concurrent)
+    b = throughput(RankwiseMedianMethod, n, args.concurrent)
+    print(f"{args.assets} assets, {n} tiles over {args.concurrent} concurrent requests: "
+          f"stock {n / a:5.1f} tiles/s, stock-once {n / c:5.1f} tiles/s, rankwise {n / b:5.1f} tiles/s "
+          f"({a / b:.2f}x vs stock, {c / b:.2f}x vs stock-once)")
+    raise SystemExit
 
 
 for th in (1,):

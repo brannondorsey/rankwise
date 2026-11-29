@@ -6,6 +6,7 @@ import { Image } from "image-js";
 import { best, loadRankwise } from "./common.mjs";
 
 const rw = await loadRankwise();
+const THREADS = Number(process.env.RW_THREADS || 1);   // rankwise threads; image-js itself is single-threaded
 
 function reflect101(i, n) {
   if (n === 1) return 0;
@@ -29,7 +30,7 @@ function rwMedianFilter(image, cellSize = 3) {
     const len = (h - 1) * pw + w;            // the last output row ends w pixels in
     for (let dy = 0; dy < cellSize; dy++)
       for (let dx = 0; dx < cellSize; dx++) frames.push(pad.subarray(dy * pw + dx, dy * pw + dx + len));
-    const [med] = rw.selectRanks(frames, [(cellSize * cellSize - 1) / 2]);
+    const [med] = rw.selectRanks(frames, [(cellSize * cellSize - 1) / 2], { threads: THREADS });
     for (let y = 0; y < h; y++)
       for (let x = 0; x < w; x++) dst[(y * w + x) * channels + c] = med[y * pw + x];
   }
@@ -37,7 +38,7 @@ function rwMedianFilter(image, cellSize = 3) {
 }
 
 const w = 4000, h = 3000;
-console.log(`image-js ${JSON.parse(await (await import("node:fs/promises")).readFile(new URL("./node_modules/image-js/package.json", import.meta.url))).version}, rankwise ${rw.backend}/${rw.isa}, ${w}x${h}, one thread`);
+console.log(`image-js ${JSON.parse(await (await import("node:fs/promises")).readFile(new URL("./node_modules/image-js/package.json", import.meta.url))).version}, rankwise ${rw.backend}/${rw.isa}, ${w}x${h}, rankwise threads=${THREADS}`);
 for (const colorModel of ["GREY", "RGB"]) {
   const img = new Image(w, h, { colorModel });
   const d = img.getRawImage().data;

@@ -29,6 +29,7 @@ from astropy.stats import mad_std
 import ccdproc
 from ccdproc import Combiner
 import rankwise as rw
+THREADS = int(os.environ.get("RW_THREADS", "1"))  # rankwise threads per call; the stock libraries are single-threaded
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--frames", type=int, default=20)
@@ -52,7 +53,7 @@ def rw_sigma_clipping(self, low_thresh=3, high_thresh=3, func="mean", dev_func="
     rw.clip_combine(data, method="mad" if spread == "mad" else "sigma",
                     sigma_lower=low_thresh if low_thresh is not None else np.inf,
                     sigma_upper=high_thresh if high_thresh is not None else np.inf,
-                    maxiters=kwd.get("maxiters", 1), mask=mask,
+                    maxiters=kwd.get("maxiters", 1), mask=mask, threads=THREADS,
                     # astropy's Python path (callable cenfunc/stdfunc) keeps float32 data in float32
                     precision="f32" if data.dtype == np.float32 else None)
     self.data_arr.mask |= mask
@@ -63,8 +64,8 @@ def rw_median_combine(self, median_func=None, scale_to=None, uncertainty_func=cc
         return _orig_median_combine(self, median_func, scale_to, uncertainty_func)
     data = self._get_nan_substituted_data(self._get_scaled_data(scale_to))
     masked_values = np.isnan(data).sum(axis=0)
-    medianed = rw.nanmedian(data, axis=0)
-    uncertainty = rw.mad(data, axis=0, nan_policy="omit") * 1.482602218505602
+    medianed = rw.nanmedian(data, axis=0, threads=THREADS)
+    uncertainty = rw.mad(data, axis=0, nan_policy="omit", threads=THREADS) * 1.482602218505602
     uncertainty /= np.sqrt(len(self.data_arr) - masked_values)
     out = CCDData(np.asarray(medianed, dtype=self.dtype), mask=masked_values == len(self.data_arr),
                   unit=self.unit, uncertainty=ccdproc.combiner.StdDevUncertainty(np.asarray(uncertainty)))

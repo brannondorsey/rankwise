@@ -20,6 +20,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import rankwise as rw
+THREADS = int(os.environ.get("RW_THREADS", "1"))  # rankwise threads per call; the stock libraries are single-threaded
 import xclim
 import xclim.core.utils as xu
 from xclim.core.calendar import percentile_doy
@@ -29,6 +30,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--grid", type=int, default=50, help="grid is grid x grid cells")
 ap.add_argument("--years", type=int, default=30)
 ap.add_argument("--skip-bootstrap", action="store_true")
+ap.add_argument("--only-ensemble", action="store_true")
+ap.add_argument("--chunks", type=int, default=0, help="dask-chunk the ensemble along time (0 = plain NumPy)")
 args = ap.parse_args()
 
 METHOD = {(1.0, 1.0): "linear", (1 / 3, 1 / 3): "median_unbiased", (3 / 8, 3 / 8): "normal_unbiased",
@@ -45,7 +48,7 @@ def rw_calc_perc(arr, percentiles=None, alpha=1.0, beta=1.0, copy=True):
     if method is None or arr.shape[-1] > 512 or arr.dtype not in (np.float32, np.float64):
         return _orig_calc_perc(arr, percentiles, alpha, beta, copy)
     q = np.asarray(percentiles, dtype=np.float64) / 100.0
-    res = rw.nanquantile(arr, q, axis=-1, method=method)       # (nq, ...), no copy of arr
+    res = rw.nanquantile(arr, q, axis=-1, method=method, threads=THREADS)  # (nq, ...), no copy of arr
     return np.moveaxis(res, 0, -1)
 
 
@@ -114,7 +117,7 @@ def rw_percentile_doy(arr, window=5, per=10.0, alpha=1 / 3, beta=1 / 3):
     out = np.empty((len(days), len(q)) + data.shape[1:], np.result_type(data.dtype, np.float64))
     for i, d in enumerate(days):
         idx = [j for t in np.flatnonzero(doy == d) for j in range(t - half, t + half + 1) if 0 <= j < T]
-        rw.nanquantile([data[j] for j in idx], q, method=method, out=out[i])
+        rw.nanquantile([data[j] for j in idx], q, method=method, out=out[i], threads=THREADS)
     dims = ("dayofyear", "percentiles") + tuple(x for x in arr.dims if x != "time")
     p = xr.DataArray(out, dims=dims, coords={"dayofyear": days, "percentiles": per_list,
                                               **{k: arr.coords[k] for k in dims[2:] if k in arr.coords}})
@@ -130,26 +133,27 @@ ny = nx = args.grid
 tx = tasmax(ny, nx, args.years)
 print(f"tasmax: {args.years} years daily on {ny}x{nx} cells ({tx.nbytes / 1e6:.0f} MB)")
 
-print("1. percentile_doy(per=90, window=5)  [H&F method 8, 150 samples per cell-day]")
-compare("percentile_doy", lambda: percentile_doy(tx, window=5, per=90).compute())
+if not args.only_ensemble:
+    print("1. percentile_doy(per=90, window=5)  [H&F method 8, 150 samples per cell-day]")
+    compare("percentile_doy", lambda: percentile_doy(tx, window=5, per=90).compute())
 
-print("1b. percentile_doy rewritten around rankwise frame lists (no xarray reshaping)")
-ref_dt, ref = best(lambda: percentile_doy(tx, window=5, per=90).compute(), 2)
-new_dt, new = best(lambda: rw_percentile_doy(tx, window=5, per=90), 3)
-new = new.transpose(*ref.dims)
-print(f"  xclim {ref_dt:.2f} s -> rankwise frame lists {new_dt:.2f} s ({ref_dt / new_dt:.1f}x); "
-      f"identical={np.array_equal(ref.values, new.values, equal_nan=True)}")
+    print("1b. percentile_doy rewritten around rankwise frame lists (no xarray reshaping)")
+    ref_dt, ref = best(lambda: percentile_doy(tx, window=5, per=90).compute(), 2)
+    new_dt, new = best(lambda: rw_percentile_doy(tx, window=5, per=90), 3)
+    new = new.transpose(*ref.dims)
+    print(f"  xclim {ref_dt:.2f} s -> rankwise frame lists {new_dt:.2f} s ({ref_dt / new_dt:.1f}x); "
+          f"identical={np.array_equal(ref.values, new.values, equal_nan=True)}")
 
-if not args.skip_bootstrap:
-    from xclim.compute import tx90p
-    yrs = min(args.years, 10)
-    tb = tx.sel(time=slice("1981", str(1980 + yrs)))
-    ti = tx.sel(time=slice("1981", str(1980 + 2 * yrs)))
-    print(f"2. tx90p(bootstrap=True): {yrs}-year base period, {2 * yrs}-year index period")
-    def boot():
-        per = percentile_doy(tb, window=5, per=90).sel(percentiles=90)
-        return tx90p(ti, per, freq="YS", bootstrap=True).compute()
-    compare("tx90p bootstrap", boot, reps=1)
+    if not args.skip_bootstrap:
+        from xclim.compute import tx90p
+        yrs = min(args.years, 10)
+        tb = tx.sel(time=slice("1981", str(1980 + yrs)))
+        ti = tx.sel(time=slice("1981", str(1980 + 2 * yrs)))
+        print(f"2. tx90p(bootstrap=True): {yrs}-year base period, {2 * yrs}-year index period")
+        def boot():
+            per = percentile_doy(tb, window=5, per=90).sel(percentiles=90)
+            return tx90p(ti, per, freq="YS", bootstrap=True).compute()
+        compare("tx90p bootstrap", boot, reps=1)
 
 print("3. ensemble_percentiles(values=[10,50,90]) over 30 members, 1 year daily")
 rng = np.random.default_rng(1)
@@ -158,4 +162,6 @@ ens = xr.DataArray(
     dims=("realization", "time", "lat", "lon"))
 ens = ens.transpose("time", "lat", "lon", "realization")      # members contiguous, as after concat on the last axis
 ens_r = xr.DataArray(np.ascontiguousarray(np.moveaxis(ens.values, -1, 0)), dims=("realization", "time", "lat", "lon"))
-compare("ensemble_percentiles", lambda: ensemble_percentiles(ens_r, values=[10, 50, 90], split=False))
+if args.chunks:
+    ens_r = ens_r.chunk({"realization": -1, "time": args.chunks})
+compare("ensemble_percentiles", lambda: ensemble_percentiles(ens_r, values=[10, 50, 90], split=False).compute())

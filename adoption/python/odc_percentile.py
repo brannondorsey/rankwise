@@ -16,10 +16,12 @@ import xarray as xr
 import odc.algo._percentile as op
 from odc.algo._masking import keep_good_np
 import rankwise as rw
+THREADS = int(os.environ.get("RW_THREADS", "1"))  # rankwise threads per call; the stock libraries are single-threaded
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--scenes", type=int, default=40)
 ap.add_argument("--size", type=int, default=2048)
+ap.add_argument("--chunks", type=int, default=0, help="dask chunk size in x/y (0 = plain NumPy)")
 args = ap.parse_args()
 
 _np_percentile = op.np_percentile
@@ -29,7 +31,7 @@ def rw_np_percentile(xx, percentile, nodata):
     if xx.dtype != np.uint16 or np.isnan(nodata) or xx.shape[0] > 512:
         return _np_percentile(xx, percentile, nodata)
     valid_counts = (xx != nodata).sum(axis=0)
-    out = rw.quantile(xx, percentile, axis=0, method="nearest", nodata=int(nodata))
+    out = rw.quantile(xx, percentile, axis=0, method="nearest", nodata=int(nodata), threads=THREADS)
     out = np.where(np.isnan(out), nodata, out).astype(xx.dtype) if out.dtype.kind == "f" else out
     return keep_good_np(out, valid_counts >= 3, nodata)
 
@@ -43,7 +45,10 @@ for b in ("red", "nir", "swir1"):
     x[clouds] = 0                                       # nodata = 0, as Landsat C2 / S2 L2A fill
     bands[b] = xr.DataArray(x, dims=("time", "y", "x"))
 ds = xr.Dataset(bands)
-print(f"{T} scenes x 3 bands x {S}x{S} uint16, 45% nodata; xr_quantile_bands([0.1, 0.5, 0.9])")
+if args.chunks:
+    ds = ds.chunk({"time": -1, "y": args.chunks, "x": args.chunks})   # dask threads = all cores
+print(f"{T} scenes x 3 bands x {S}x{S} uint16, 45% nodata; xr_quantile_bands([0.1, 0.5, 0.9])"
+      + (f"; dask chunks {args.chunks}x{args.chunks}, threaded scheduler" if args.chunks else "") + f"; rankwise threads={THREADS}")
 
 res = {}
 for label, f in (("odc-algo", _np_percentile), ("rankwise", rw_np_percentile)):
@@ -51,7 +56,7 @@ for label, f in (("odc-algo", _np_percentile), ("rankwise", rw_np_percentile)):
     best = None
     for _ in range(2):
         t0 = time.perf_counter()
-        r = op.xr_quantile_bands(ds, [0.1, 0.5, 0.9], nodata=0)
+        r = op.xr_quantile_bands(ds, [0.1, 0.5, 0.9], nodata=0).compute()
         dt = time.perf_counter() - t0
         best = (dt, r) if best is None or dt < best[0] else best
     res[label] = best

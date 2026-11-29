@@ -15,6 +15,7 @@ import numpy as np
 import scipy.ndimage
 import librosa
 import rankwise as rw
+THREADS = int(os.environ.get("RW_THREADS", "1"))  # rankwise threads per call; the stock libraries are single-threaded
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--seconds", type=float, default=180)
@@ -49,7 +50,7 @@ def rw_median_filter(input, size=None, footprint=None, output=None, mode="reflec
         p = np.pad(a, pad, mode="symmetric")            # scipy "reflect" = numpy "symmetric"
         # the k window offsets of the padded copy, as k views (no copies)
         frames = [p[(slice(None),) * ax + (slice(j, j + n),)] for j in range(k)]
-        r = rw.median(frames, out=output)
+        r = rw.median(frames, out=output, threads=THREADS)
     spent[0] += time.perf_counter() - t
     return r
 

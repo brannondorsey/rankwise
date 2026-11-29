@@ -9,10 +9,10 @@ mean's time plus rankwise's time for the same stack with preset="siril" (measure
 
   python adoption/c/siril/blackbox.py [--threads 1]
 """
-import argparse, subprocess, sys, tempfile, time
+import argparse, os, subprocess, sys, tempfile, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench"))
-import common  # noqa: E402  (pins thread pools)
+import common  # noqa: E402  (pins thread pools to 1)
 import numpy as np  # noqa: E402
 from astropy.io import fits  # noqa: E402
 import rankwise as rw  # noqa: E402
@@ -21,6 +21,7 @@ from common import astro_stack  # noqa: E402
 ap = argparse.ArgumentParser()
 ap.add_argument("--threads", type=int, default=1)
 args = ap.parse_args()
+os.environ["RAYON_NUM_THREADS"] = str(args.threads)   # common.py pinned it to 1; rankwise caps threads= by it
 
 
 def siril(work, lines):
