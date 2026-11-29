@@ -113,13 +113,15 @@ finite value, exactly as `astropy.stats.sigma_clip(..., axis=...)` builds its ma
   stack every pass. One pass per block builds partial sums of `y = x - median` and `y²`
   outward from the median rank, so the sum over any kept range `[lo, hi)` is
   `P[hi] - P[lo]`: four gathers per pass instead of two masked passes over all `n`
-  registers. While the range contains the median rank (any clip that keeps its median),
-  both terms add only kept values, so nothing cancels against a rejected outlier, and with
-  the median as the shift the second moment loses at most a factor of two to `y`'s mean
-  (|mean − median| ≤ σ): the bounds are as accurate as a two-pass sum. Siril's convention
-  keeps two-pass sums, whose float32 rounding is what reproduces `siril-cli`. The combined
-  mean is still the masked sum over the final range, in the same order as before, so outputs
-  only change where a decision does.
+  registers. While the range keeps the median's ranks, both terms add only kept values, so
+  nothing cancels against a rejected outlier, and the shift is a kept value, so
+  `(median − mean)² ≤ cnt·σ²`: the second moment loses at most a factor of `cnt` in relative
+  precision. A lane whose range has dropped one of those values would cancel badly (the
+  median can sit far above a tight cluster that survives it), so it takes two-pass sums
+  for the rest of the clip. `cenfunc="mean"` divides the range's sum once, as before.
+  Siril's convention keeps two-pass sums, whose float32 rounding is what reproduces
+  `siril-cli`. The combined mean is still the masked sum over the final range, in the same
+  order as before, so outputs only change where a decision does.
 * **Both halves at once.** With f64 statistics on f32 data a block's 16 lanes are two f64
   vectors. A pass is a chain of dependent gathers, a division, a square root and compares,
   so the two halves run as one `Pair` vector: two independent chains in one instruction

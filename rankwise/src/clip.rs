@@ -261,11 +261,12 @@ unsafe fn std_range<C: FVector>(cb: *const C, n: usize, lo: C, hi: C, mean: C, c
 
 /// Anchored partial sums of `y = x - r` and `y²` over each lane's valid ranks `[0, m)`, around
 /// the anchor rank `a = floor(m / 2)`: `p[k] = -sum(y[k..a])` for `k < a` and `sum(y[a..k])`
-/// for `k >= a`, so `p[hi] - p[lo]` is the sum over `[lo, hi)`. While `lo <= a <= hi`, as
-/// in any sigma clip that keeps its median, both terms add only values inside the range:
-/// nothing cancels against rejected outliers, and with `r` the median the second moment
-/// loses at most a factor of two to `y`'s mean, so the statistics are as accurate as a
-/// two-pass sum over the range. `uniform` (every lane has `m = n`) skips the masks and gives
+/// for `k >= a`, so `p[hi] - p[lo]` is the sum over `[lo, hi)`. While the range keeps the
+/// ranks `r` comes from (`a`, and `a - 1` for even `m`), both terms add only values inside
+/// it, so nothing cancels against rejected outliers, and `r` is a kept value, so
+/// `(r - mean)² <= cnt·var`: the cancellation in `sum(y²) - sum(y)²/cnt` costs at most a
+/// factor of `cnt` in relative precision. Once a lane rejects one of those values, `sigma`
+/// gives it two-pass sums. `uniform` (every lane has `m = n`) skips the masks and gives
 /// the same bits.
 #[inline(always)]
 unsafe fn anchored<C: FVector>(cb: *const C, n: usize, m: C, r: C, uniform: bool, p1: *mut C, p2: *mut C) {
@@ -375,6 +376,9 @@ unsafe fn sigma<C: FVector + SortVec>(
     let sums = spread == Spread::Std && !siril;
     let (p1, p2) = (p, p.add(n + 1));
     let r = if sums { median_range(cb, n, zero, m) } else { zero };
+    // The ranks `r` comes from: the anchored sums are only accurate while the range keeps both.
+    let half = sp::<C>(0.5);
+    let (alo, ahi) = (m.sub(sp::<C>(1.0)).max(zero).mul(half).trunc_rank(), m.mul(half).trunc_rank());
     if sums {
         anchored(cb, n, m, r, uniform, p1, p2);
     }
@@ -392,7 +396,19 @@ unsafe fn sigma<C: FVector + SortVec>(
             let ss = t2.sub(t1.mul(t1).mul(rc));
             let ss = C::select(ss.lt(zero), zero, ss);
             let var = if ddof == 0.0 { ss.mul(rc) } else { ss.div(cnt.sub(sp::<C>(ddof))) };
-            (if center == Center::Median { med } else { r.add(t1.mul(rc)) }, var.sqrt())
+            let mut s = var.sqrt();
+            // The mean as one division of the range's sum, like astropy's (and exact where the
+            // sum is, as on integer data); `r + sum(y) / cnt` would round three times.
+            let mean = if center == Center::Mean { sum_range(cb, n, lo, hi).div(cnt) } else { zero };
+            // A lane that has rejected a value `r` came from has `r` outside its range, and the
+            // subtraction above cancels (down to s = 0, which rejects everything): it takes the
+            // two-pass standard deviation instead.
+            let off = active.andnot(lo.lt(alo.add(sp::<C>(1.0))).and(ahi.lt(hi)));
+            if off.any() {
+                let mean = if center == Center::Mean { mean } else { sum_range(cb, n, lo, hi).div(cnt) };
+                s = C::select(off, std_range(cb, n, lo, hi, mean, cnt, ddof), s);
+            }
+            (if center == Center::Median { med } else { mean }, s)
         } else {
             let mean = if need_mean { sum_range(cb, n, lo, hi).div(cnt) } else { zero };
             let s = match spread {
