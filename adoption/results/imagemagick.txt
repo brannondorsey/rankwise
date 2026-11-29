@@ -1,0 +1,4 @@
+ppm x15 threads=1  mean(ref, ~I/O)   4.77 s  median stock  32.96 s  rankwise   3.25 s  (10.1x)  differing pixels: 0 (0)
+ppm x15 threads=4  mean(ref, ~I/O)   3.32 s  median stock  10.51 s  rankwise   2.29 s  (4.6x)  differing pixels: 0 (0)
+png x15 threads=1  mean(ref, ~I/O)  18.04 s  median stock  38.34 s  rankwise   8.74 s  (4.4x)  differing pixels: 0 (0)
+png x15 threads=4  mean(ref, ~I/O)  15.24 s  median stock  15.68 s  rankwise   7.59 s  (2.1x)  differing pixels: 0 (0)

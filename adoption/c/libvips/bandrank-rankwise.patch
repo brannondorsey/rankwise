@@ -1,0 +1,66 @@
+diff --git a/libvips/conversion/bandrank.c b/libvips/conversion/bandrank.c
+index e2de053..77ca030 100644
+--- a/libvips/conversion/bandrank.c
++++ b/libvips/conversion/bandrank.c
+@@ -52,6 +52,7 @@
+ #include <math.h>
+ 
+ #include <vips/vips.h>
++#include <rankwise.h>
+ #include <vips/internal.h>
+ #include <vips/debug.h>
+ 
+@@ -173,6 +174,53 @@ vips_bandrank_buffer(VipsBandarySequence *seq,
+ 	VipsBandary *bandary = seq->bandary;
+ 	VipsBandrank *bandrank = (VipsBandrank *) bandary;
+ 	VipsImage **in = bandary->ready;
++
++	/* rankwise: one call per line. float goes straight in; 8- and 16-bit
++	 * unsigned images are widened to float (exact) and narrowed back.
++	 */
++	if (bandary->n <= RW_MAX_FRAMES &&
++		(in[0]->BandFmt == VIPS_FORMAT_FLOAT ||
++			in[0]->BandFmt == VIPS_FORMAT_UCHAR ||
++			in[0]->BandFmt == VIPS_FORMAT_USHORT)) {
++		int rsz = width * in[0]->Bands;
++		size_t rank = bandrank->index;
++		if (in[0]->BandFmt == VIPS_FORMAT_FLOAT) {
++			float *outs[1] = { (float *) q };
++			if (rw_select_ranks_f32((const float *const *) p, bandary->n, rsz,
++					&rank, 1, outs) == RW_OK)
++				return;
++		}
++		else {
++			float *buf = g_new(float, (size_t) (bandary->n + 1) * rsz);
++			const float **fr = g_new(const float *, bandary->n);
++			float *o = buf + (size_t) bandary->n * rsz;
++			float *outs[1] = { o };
++			int ii, xx;
++			for (ii = 0; ii < bandary->n; ii++) {
++				float *f = buf + (size_t) ii * rsz;
++				if (in[0]->BandFmt == VIPS_FORMAT_UCHAR)
++					for (xx = 0; xx < rsz; xx++)
++						f[xx] = ((unsigned char *) p[ii])[xx];
++				else
++					for (xx = 0; xx < rsz; xx++)
++						f[xx] = ((unsigned short *) p[ii])[xx];
++				fr[ii] = f;
++			}
++			rw_status st = rw_select_ranks_f32(fr, bandary->n, rsz, &rank, 1, outs);
++			if (st == RW_OK) {
++				if (in[0]->BandFmt == VIPS_FORMAT_UCHAR)
++					for (xx = 0; xx < rsz; xx++)
++						((unsigned char *) q)[xx] = (unsigned char) o[xx];
++				else
++					for (xx = 0; xx < rsz; xx++)
++						((unsigned short *) q)[xx] = (unsigned short) o[xx];
++			}
++			g_free(buf);
++			g_free((void *) fr);
++			if (st == RW_OK)
++				return;
++		}
++	}
+ 	int sz = width * in[0]->Bands;
+ 	VipsPel *sort_buffer = seq->pixels;
+ 

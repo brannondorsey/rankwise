@@ -1,0 +1,84 @@
+diff --git a/libavfilter/vf_xmedian.c b/libavfilter/vf_xmedian.c
+index 7f64a96..0051148 100644
+--- a/libavfilter/vf_xmedian.c
++++ b/libavfilter/vf_xmedian.c
+@@ -26,6 +26,7 @@
+ #include "libavutil/opt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/qsort.h"
++#include <rankwise.h>
+ 
+ #include "avfilter.h"
+ #include "filters.h"
+@@ -53,6 +54,8 @@ typedef struct XMedianContext {
+ 
+     uint8_t **data;
+     int *linesize;
++    float *rwbuf;      /* nb_threads x (nb_inputs + 2) x width floats */
++    int rwstride;
+ 
+     AVFrame **frames;
+     FFFrameSync fs;
+@@ -166,17 +169,30 @@ static int median_frames ## name(AVFilterContext *ctx, void *arg, int jobnr, int
+             srcf[i] = in[i]->data[p] + slice_start * linesize[i];                               \
+                                                                                                 \
+         for (int y = slice_start; y < slice_end; y++) {                                         \
+-            for (int x = 0; x < width; x++) {                                                   \
+-                for (int i = 0; i < nb_inputs; i++) {                                           \
+-                    const type *src = (const type *)srcf[i];                                    \
+-                    values[i] = src[x];                                                         \
+-                }                                                                               \
+-                                                                                                \
+-                AV_QSORT(values, nb_inputs, type, comparei);                                    \
+-                if (nb_inputs & 1)                                                              \
+-                    dst[x] = values[index];                                                     \
+-                else                                                                            \
+-                    dst[x] = (values[index] + values[index - 1]) >> 1;                          \
++            float *buf = s->rwbuf + (size_t)jobnr * s->rwstride;                                \
++            const float *fr[256];                                                               \
++            float *outs[2] = { buf + (size_t)nb_inputs * width, buf + (size_t)(nb_inputs + 1) * width }; \
++            size_t ranks[2];                                                                    \
++            size_t nranks = 1;                                                                  \
++            for (int i = 0; i < nb_inputs; i++) {                                               \
++                const type *src = (const type *)srcf[i];                                        \
++                float *f = buf + (size_t)i * width;                                             \
++                for (int x = 0; x < width; x++)                                                 \
++                    f[x] = src[x];                                                              \
++                fr[i] = f;                                                                      \
++            }                                                                                   \
++            if (nb_inputs & 1) {                                                                \
++                ranks[0] = index;                                                               \
++            } else {                                                                            \
++                ranks[0] = index - 1; ranks[1] = index; nranks = 2;                             \
++            }                                                                                   \
++            rw_select_ranks_f32(fr, nb_inputs, width, ranks, nranks, outs);                     \
++            if (nb_inputs & 1) {                                                                \
++                for (int x = 0; x < width; x++)                                                 \
++                    dst[x] = (type)outs[0][x];                                                  \
++            } else {                                                                            \
++                for (int x = 0; x < width; x++)                                                 \
++                    dst[x] = ((int)outs[0][x] + (int)outs[1][x]) >> 1;                          \
+             }                                                                                   \
+                                                                                                 \
+             dst += dst_linesize;                                                                \
+@@ -285,6 +301,12 @@ static int config_output(AVFilterLink *outlink)
+     if (!s->linesize)
+         return AVERROR(ENOMEM);
+ 
++    rw_set_threads(1); /* FFmpeg's slice threads call rankwise concurrently */
++    s->rwstride = (s->nb_inputs + 2) * FFALIGN(inlink->w, 16);
++    s->rwbuf = av_malloc_array((size_t)s->nb_threads * s->rwstride, sizeof(float));
++    if (!s->rwbuf)
++        return AVERROR(ENOMEM);
++
+     if (!s->xmedian)
+         return 0;
+ 
+@@ -326,6 +348,7 @@ static av_cold void uninit(AVFilterContext *ctx)
+     av_freep(&s->frames);
+     av_freep(&s->data);
+     av_freep(&s->linesize);
++    av_freep(&s->rwbuf);
+ }
+ 
+ static int activate(AVFilterContext *ctx)

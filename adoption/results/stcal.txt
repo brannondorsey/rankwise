@@ -1,0 +1,25 @@
+== 2048x2048 --ngroups 5
+numpy     detect_jumps_data    4.24 s   of which nanmedian   2.33 s
+rankwise  detect_jumps_data    2.07 s   of which nanmedian   0.16 s
+group DQ identical: True
+end-to-end speedup: 2.04x   median share before: 55%
+== 2048x2048 --ngroups 10
+numpy     detect_jumps_data    8.49 s   of which nanmedian   3.85 s
+rankwise  detect_jumps_data    4.94 s   of which nanmedian   0.17 s
+group DQ identical: True
+end-to-end speedup: 1.72x   median share before: 45%
+== 2048x2048 --ngroups 20
+numpy     detect_jumps_data    4.32 s   of which nanmedian   2.26 s
+rankwise  detect_jumps_data    2.21 s   of which nanmedian   0.19 s
+group DQ identical: True
+end-to-end speedup: 1.95x   median share before: 52%
+== 2048x2048 --ngroups 10 --showers
+Not enough differences for shower detections
+rankwise  detect_jumps_data   62.93 s   of which nanmedian   0.18 s
+group DQ identical: True
+end-to-end speedup: 1.04x   median share before: 6%
+== 2048x2048 --ngroups 5 --nints 4
+numpy     detect_jumps_data   19.16 s   of which nanmedian   7.49 s
+rankwise  detect_jumps_data   12.25 s   of which nanmedian   0.30 s
+group DQ identical: True
+end-to-end speedup: 1.56x   median share before: 39%

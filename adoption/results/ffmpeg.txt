@@ -1,0 +1,10 @@
+input: 1080p yuv420p; raw = 120 frames from memory-cached raw file; h264 = 300 frames decoded
+input  threads radius    stock_s rankwise_s  speedup identical
+raw    1       1            8.06      1.60     5.0x yes
+raw    1       2           16.32      1.76     9.3x yes
+raw    1       3           29.38      1.97    14.9x yes
+raw    1       7           97.96      3.18    30.8x yes
+h264   1       2           59.79     22.83     2.6x
+h264   1       7          284.43     26.73    10.6x
+h264 decode only, threads=1: 18.136100607 s
+h264 decode only, threads=4: 18.659487339 s
