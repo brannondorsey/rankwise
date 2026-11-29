@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#04060a">
   <meta name="color-scheme" content="dark">
   <meta property="og:title" content="rankwise">
-  <meta property="og:description" content="Lane-parallel SIMD order statistics. 21× faster medians, 15× faster sigma clipping, identical to NumPy and astropy.">
+  <meta property="og:description" content="Lane-parallel SIMD order statistics. 22× faster medians, 20× faster sigma clipping, identical to NumPy and astropy.">
   <meta property="og:image" content="data/og.jpg">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
 </head>
@@ -41,9 +41,9 @@
           <h1>Order statistics<br><span class="grad">with SIMD hardware acceleration</span></h1>
           <p class="lede">Medians, quantiles and sigma clipping along any axis.<br class="br-wide"> SIMD across slices. Identical to NumPy.</p>
           <div class="hero-stats">
-            <div><b>21×</b><span>faster median</span></div>
-            <div><b>15×</b><span>faster σ-clip</span></div>
-            <div><b>72×</b><span>faster quantiles</span></div>
+            <div><b>22×</b><span>faster median</span></div>
+            <div><b>20×</b><span>faster σ-clip</span></div>
+            <div><b>76×</b><span>faster quantiles</span></div>
           </div>
           <div class="cta">
             <a class="btn btn-primary" href="#lanes">How it works <span aria-hidden="true">↓</span></a>
@@ -134,7 +134,7 @@
         </div>
         <div class="sweep-card">
           <div class="race-top">
-            <div class="sweep-title"><b class="mono" id="sweep-big">≥ 5.8×</b><span>at every depth from 8 to 511 frames</span></div>
+            <div class="sweep-title"><b class="mono" id="sweep-big">≥ 7.2×</b><span>at every depth from 8 to 511 frames</span></div>
             <div class="seg seg-sm" id="sweep-op">
               <button data-k="median" class="on">Median</button>
               <button data-k="sigclip">σ-clip</button>

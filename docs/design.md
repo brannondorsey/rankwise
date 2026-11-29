@@ -171,11 +171,11 @@ frames of 2048×2048 ran at 11 ns/px, against 8 with the prefetch. Two things br
   | Frames (1024×1024, 2 MiB pages) | 8 | 16 | 24 | 31 | 40 | 47 | 63 |
   |---|---|---|---|---|---|---|---|
   | median, previous build (direct reads) | 0.98 | 1.22 | 1.33 | 1.63 | 1.61 | 1.92 | 1.08 |
-  | median, skewed reads | 1.06 | 1.03 | 1.13 | 1.19 | 1.16 | 1.20 | 1.21 |
-  | sigma clip, skewed reads | 1.03 | 1.03 | 1.07 | 1.10 | 1.07 | 1.02 | 1.06 |
+  | median, skewed reads | 1.29 | 1.27 | 1.28 | 1.22 | 1.14 | 1.17 | 1.18 |
+  | sigma clip, skewed reads | 1.09 | 1.09 | 1.07 | 1.09 | 1.18 | 1.11 | 1.07 |
 
   (63 frames are staged in both builds.) Skewed reads of cache-resident data cost the same as
-  direct ones, so the remaining 2–21% is on the memory side (each ratio
+  direct ones, so the remaining 7–29% is on the memory side (each ratio
   is the best of four interleaved rounds on a noisy VM). With 4 KiB pages
   a 1.3× gap at 31 frames remains that skewing does not touch; its cause is not identified
   (no hardware counters on this VM). Padding frames by 64 bytes when you allocate them is

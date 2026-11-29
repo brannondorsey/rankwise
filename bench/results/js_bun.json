@@ -5,7 +5,7 @@
   "isa": "avx512"
  },
  "quick": false,
- "date": "2026-11-12T15:06:04.930Z",
+ "date": "2026-11-29T17:33:48.649Z",
  "arch": "x64",
  "results": [
   {
@@ -17,45 +17,45 @@
    "rows": [
     {
      "tool": "rankwise native (avx512)",
-     "ms": 15.660504999999944,
+     "ms": 15.079951999999821,
      "check": "identical",
-     "vsFastestJs": 45.535737704499375
+     "vsFastestJs": 43.38632583180685
     },
     {
      "tool": "rankwise wasm simd128",
-     "ms": 66.23263399999996,
+     "ms": 50.44397799999979,
      "check": "identical",
-     "vsFastestJs": 10.766786777647992
+     "vsFastestJs": 12.970105390974565
     },
     {
      "tool": "rankwise wasm simd128, zero-copy",
-     "ms": 48.74766999999997,
+     "ms": 46.46536100000003,
      "check": "identical",
-     "vsFastestJs": 14.628650928341782
+     "vsFastestJs": 14.080676377398621
     },
     {
      "tool": "rankwise wasm portable",
-     "ms": 1349.7656269999998,
+     "ms": 1147.6288589999995,
      "check": "identical",
-     "vsFastestJs": 0.5283233131258265
+     "vsFastestJs": 0.570100434360025
     },
     {
      "tool": "JS quickselect (hand-written)",
-     "ms": 713.1126479999984,
+     "ms": 654.2637109999996,
      "check": "identical",
      "vsFastestJs": 1
     },
     {
      "tool": "JS TypedArray.sort per pixel",
-     "ms": 1086.1034139999992,
+     "ms": 957.5025209999985,
      "check": "identical",
-     "vsFastestJs": 0.6565789581432979
+     "vsFastestJs": 0.6833023377491458
     },
     {
      "tool": "d3-array median per pixel",
-     "ms": 3888.2235220000002,
+     "ms": 3442.232942999999,
      "check": "identical",
-     "vsFastestJs": 0.18340320302192709
+     "vsFastestJs": 0.19006956293602578
     }
    ]
   },
@@ -68,31 +68,31 @@
    "rows": [
     {
      "tool": "rankwise native (avx512)",
-     "ms": 61.8076570000012,
+     "ms": 47.55632699999842,
      "check": "same rejections, mean within 0.0e+0",
-     "vsFastestJs": 19.657950146856006
+     "vsFastestJs": 25.100344292780132
     },
     {
      "tool": "rankwise wasm simd128",
-     "ms": 168.74490399999922,
+     "ms": 183.4353880000017,
      "check": "same rejections, mean within 0.0e+0",
-     "vsFastestJs": 7.200287600981448
+     "vsFastestJs": 6.507360406379084
     },
     {
      "tool": "rankwise wasm simd128, zero-copy",
-     "ms": 156.1866979999977,
+     "ms": 178.772653,
      "check": "same rejections, mean within 0.0e+0",
-     "vsFastestJs": 7.779227396176959
+     "vsFastestJs": 6.677084895081778
     },
     {
      "tool": "rankwise wasm portable",
-     "ms": 1750.974823000004,
+     "ms": 1696.893508000001,
      "check": "same rejections, mean within 0.0e+0",
-     "vsFastestJs": 0.6939059454425955
+     "vsFastestJs": 0.7034502609458951
     },
     {
      "tool": "JS sort + astropy iteration",
-     "ms": 1215.0118399999992,
+     "ms": 1193.680180999996,
      "check": "same rejections, mean within 0.0e+0",
      "vsFastestJs": 1
     }
@@ -107,39 +107,39 @@
    "rows": [
     {
      "tool": "rankwise native (avx512)",
-     "ms": 27.696622000003117,
+     "ms": 27.69027100000676,
      "check": "identical",
-     "vsFastestJs": 38.52370231286253
+     "vsFastestJs": 32.93864660984292
     },
     {
      "tool": "rankwise wasm simd128",
-     "ms": 90.80579900000157,
+     "ms": 74.329816999998,
      "check": "identical",
-     "vsFastestJs": 11.750091213888012
+     "vsFastestJs": 12.270715680626914
     },
     {
      "tool": "rankwise wasm simd128, zero-copy",
-     "ms": 86.47073800000362,
+     "ms": 62.635720000005676,
      "check": "identical",
-     "vsFastestJs": 12.339161728907122
+     "vsFastestJs": 14.561659880335403
     },
     {
      "tool": "rankwise wasm portable",
-     "ms": 1570.6392960000012,
+     "ms": 1225.7539599999945,
      "check": "identical",
-     "vsFastestJs": 0.6793261977573739
+     "vsFastestJs": 0.7440971685704434
     },
     {
      "tool": "JS TypedArray.sort per cell",
-     "ms": 1066.9764209999994,
+     "ms": 912.0800510000045,
      "check": "identical",
      "vsFastestJs": 1
     },
     {
      "tool": "d3-array quantile per cell",
-     "ms": 13168.631119999991,
+     "ms": 11120.58185300001,
      "check": "identical",
-     "vsFastestJs": 0.0810240951604695
+     "vsFastestJs": 0.08201729577251857
     }
    ]
   },
@@ -152,31 +152,31 @@
    "rows": [
     {
      "tool": "rankwise native (avx512)",
-     "ms": 20.113521999999648,
+     "ms": 14.108657999997376,
      "check": "identical",
-     "vsFastestJs": 22.732341754965432
+     "vsFastestJs": 31.247377461419504
     },
     {
      "tool": "rankwise wasm simd128",
-     "ms": 39.47723899999983,
+     "ms": 39.461226999992505,
      "check": "identical",
-     "vsFastestJs": 11.582052534119972
+     "vsFastestJs": 11.171942575431771
     },
     {
      "tool": "rankwise wasm simd128, zero-copy",
-     "ms": 37.94363900000462,
+     "ms": 36.887086000002455,
      "check": "identical",
-     "vsFastestJs": 12.050174101644602
+     "vsFastestJs": 11.951569229403608
     },
     {
      "tool": "rankwise wasm portable",
-     "ms": 424.20423199998913,
+     "ms": 391.90280700000585,
      "check": "identical",
-     "vsFastestJs": 1.077847464756126
+     "vsFastestJs": 1.1249181024620407
     },
     {
      "tool": "JS filter + quickselect",
-     "ms": 457.2274560000078,
+     "ms": 440.858561999994,
      "check": "identical",
      "vsFastestJs": 1
     }
@@ -189,73 +189,73 @@
     {
      "n": 4,
      "npix": 8388608,
-     "native": 48.756150999994134,
-     "simd": 111.17175900000439,
-     "portable": 434.9712639999925,
-     "jsSelect": 806.2783469999995,
+     "native": 29.074030999996467,
+     "simd": 100.51524400000926,
+     "portable": 454.76590600000054,
+     "jsSelect": 765.338447999995,
      "check": "identical, native identical"
     },
     {
      "n": 8,
      "npix": 4194304,
-     "native": 28.854372999994666,
-     "simd": 66.78883400000632,
-     "portable": 698.0274579999968,
-     "jsSelect": 980.2111010000081,
+     "native": 18.202485000001616,
+     "simd": 59.40816400000767,
+     "portable": 614.3500550000026,
+     "jsSelect": 956.6643279999989,
      "check": "identical, native identical"
     },
     {
      "n": 16,
      "npix": 2097152,
-     "native": 19.30794600000081,
-     "simd": 63.0485869999975,
-     "portable": 866.6683009999979,
-     "jsSelect": 1575.624609999999,
+     "native": 16.609098999993876,
+     "simd": 53.946295000001555,
+     "portable": 872.5879290000012,
+     "jsSelect": 1185.7283120000066,
      "check": "identical, native identical"
     },
     {
      "n": 31,
      "npix": 1082368,
-     "native": 22.01374000000942,
-     "simd": 110.72675299999537,
-     "portable": 1347.8135889999976,
-     "jsSelect": 1205.8107440000167,
+     "native": 17.928705999991507,
+     "simd": 51.935484999994515,
+     "portable": 1236.8227389999956,
+     "jsSelect": 1086.4523409999965,
      "check": "identical, native identical"
     },
     {
      "n": 64,
      "npix": 524288,
-     "native": 33.12140199998976,
-     "simd": 101.27631600000313,
-     "portable": 1773.0165679999918,
-     "jsSelect": 1343.4459510000015,
+     "native": 21.210410999992746,
+     "simd": 70.24419800000032,
+     "portable": 1537.3480179999897,
+     "jsSelect": 1101.1113750000077,
      "check": "identical, native identical"
     },
     {
      "n": 127,
      "npix": 264192,
-     "native": 30.282119000010425,
-     "simd": 149.38780699999188,
-     "portable": 2569.0761390000116,
-     "jsSelect": 1143.3557379999838,
+     "native": 25.912744000001112,
+     "simd": 105.21848500000488,
+     "portable": 2054.146603999994,
+     "jsSelect": 1006.5985640000144,
      "check": "identical, native identical"
     },
     {
      "n": 255,
      "npix": 131584,
-     "native": 48.58644699997967,
-     "simd": 151.31056800001534,
-     "portable": 2810.0869569999923,
-     "jsSelect": 1296.566399000003,
+     "native": 34.828870000026654,
+     "simd": 196.2814570000046,
+     "portable": 2644.836230999994,
+     "jsSelect": 1032.2832570000028,
      "check": "identical, native identical"
     },
     {
      "n": 511,
      "npix": 65664,
-     "native": 58.44852100001299,
-     "simd": 211.95494399999734,
-     "portable": 3389.829429000005,
-     "jsSelect": 1087.928694000002,
+     "native": 47.60728300001938,
+     "simd": 206.04263199999696,
+     "portable": 3136.9257769999967,
+     "jsSelect": 1056.4172470000049,
      "check": "identical, native identical"
     }
    ]
