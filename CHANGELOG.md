@@ -2,6 +2,26 @@
 
 ## 0.1.0 (unreleased)
 
+### Performance (since the first 0.1.0 draft)
+
+* **Sigma clipping.** astropy-convention clipping takes its spread from anchored partial
+  sums built once per block (each pass costs a few gathers instead of two masked passes over
+  the stack); centers, end scans and the final re-application gather every lane at once
+  instead of walking lanes in scalar code; f64 statistics run both halves of a block as one
+  instruction stream; one division per pass. Siril's convention keeps its exact float32
+  arithmetic.
+* **Every reduction.** The per-frame load loops no longer branch on the missing-value mode
+  and normalization (a jump table per frame); the mode is resolved once per block. Direct
+  reads prefetch 512 bytes ahead in every frame (skewed reads do not). Medians, ranks and
+  order-statistic quantiles in the data's own dtype are stored as vectors, and `nanmedian`
+  gathers each lane's middle ranks at once.
+* **Build.** The clip kernel is its own function per vector type, compiled only for the
+  (data, statistics) dtype pairs that can occur: a release build takes half as long.
+* Outputs are bit-identical to before on 53,853 of 53,856 differential cases (every op,
+  ISA, dtype, layout and NaN policy). The other three are one tie-heavy float64
+  `cenfunc="mean"` clip; on tie-heavy data the masks match astropy at least as often as
+  before (9 mismatched pixels of 1.9 M against 14).
+
 First release of the production library, rebuilt from the `lanestat-proto` prototype.
 
 * **Core.** One generic kernel compiled for AVX-512, AVX2, NEON and a portable fallback,

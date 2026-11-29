@@ -11,6 +11,9 @@ use core::any::TypeId;
 /// "No index" marker that every sort dtype represents exactly.
 pub(crate) const SENTINEL: usize = 65535;
 
+/// Bytes per scratch vector: the widest compute vector, a pair of 512-bit registers.
+pub(crate) const SCRATCH_VEC: usize = 128;
+
 /// Most lanes any vector type has (u16 on AVX-512).
 pub(crate) const MAXL: usize = 32;
 
@@ -143,6 +146,22 @@ pub(crate) unsafe fn put(o: &OutRow, p: usize, vals: &[f64; MAXL], lanes: usize)
     }
 }
 
+/// Write a full vector at pixel `p` directly when the output is contiguous and has the
+/// vector's own float dtype (the value is then exact as is). Returns false when the caller
+/// must go through [`put`].
+#[inline(always)]
+pub(crate) unsafe fn put_vec<S: Vector>(o: &OutRow, p: usize, v: S, lanes: usize) -> bool {
+    let same = (TypeId::of::<S::E>() == TypeId::of::<f32>() && o.dtype == DType::F32)
+        || (TypeId::of::<S::E>() == TypeId::of::<f64>() && o.dtype == DType::F64);
+    if !same || lanes != S::L || o.ps != core::mem::size_of::<S::E>() as isize {
+        return false;
+    }
+    if !o.ptr.is_null() {
+        v.store(o.ptr.offset(p as isize * o.ps) as *mut S::E);
+    }
+    true
+}
+
 /// Store a vector's lanes as f64.
 #[inline(always)]
 pub(crate) unsafe fn lanes_f64<S: Vector>(v: S, out: &mut [f64; MAXL]) {
@@ -180,6 +199,180 @@ pub(crate) unsafe fn miss_mask<S: Vector>(x: S, mode: Missing) -> S::M {
     }
 }
 
+/// A missing-value test resolved at compile time. Per-frame loops take one of these as a type
+/// parameter, chosen once per block by [`by_missing!`]: a `match` on [`Missing`] inside the
+/// loop compiled to a jump table per frame (three taken branches per frame with the
+/// normalization check), about as much time as the loads themselves.
+pub(crate) trait MissK {
+    unsafe fn mask<S: Vector>(x: S, nodata: S) -> S::M;
+}
+pub(crate) struct MNone;
+pub(crate) struct MNan;
+pub(crate) struct MNonFinite;
+pub(crate) struct MNoData;
+impl MissK for MNone {
+    #[inline(always)]
+    unsafe fn mask<S: Vector>(_x: S, _nd: S) -> S::M {
+        S::mask_none()
+    }
+}
+impl MissK for MNan {
+    #[inline(always)]
+    unsafe fn mask<S: Vector>(x: S, _nd: S) -> S::M {
+        x.nan_mask()
+    }
+}
+impl MissK for MNonFinite {
+    #[inline(always)]
+    unsafe fn mask<S: Vector>(x: S, _nd: S) -> S::M {
+        x.nonfinite_mask()
+    }
+}
+impl MissK for MNoData {
+    #[inline(always)]
+    unsafe fn mask<S: Vector>(x: S, nd: S) -> S::M {
+        x.eq(nd)
+    }
+}
+
+/// The `nodata` value as a vector (unused by the other modes).
+#[inline(always)]
+pub(crate) unsafe fn nodata_vec<S: Vector>(mode: Missing) -> S {
+    match mode {
+        Missing::NoData(v) => S::splat(S::E::from_f64(v as f64)),
+        _ => S::splat(S::E::ZERO),
+    }
+}
+
+/// Call `$f::<$S, K, NORM>(args)` with the missing-value mode `K` and the normalization flag
+/// resolved here, once, instead of inside the function's per-frame loop.
+macro_rules! by_missing {
+    ($mode:expr, $norm:expr, $f:ident::<$S:ty>($($a:expr),* $(,)?)) => {
+        match ($mode, $norm) {
+            (Missing::None, false) => $f::<$S, MNone, false>($($a),*),
+            (Missing::None, true) => $f::<$S, MNone, true>($($a),*),
+            (Missing::Nan, false) => $f::<$S, MNan, false>($($a),*),
+            (Missing::Nan, true) => $f::<$S, MNan, true>($($a),*),
+            (Missing::NonFinite, false) => $f::<$S, MNonFinite, false>($($a),*),
+            (Missing::NonFinite, true) => $f::<$S, MNonFinite, true>($($a),*),
+            (Missing::NoData(_), false) => $f::<$S, MNoData, false>($($a),*),
+            (Missing::NoData(_), true) => $f::<$S, MNoData, true>($($a),*),
+        }
+    };
+}
+
+/// [`by_missing!`] with normalization left to a runtime check (`NORM = true`): half the
+/// instances, for kernels whose per-frame work dwarfs one predictable branch.
+macro_rules! by_missing_k {
+    ($mode:expr, $f:ident::<$S:ty>($($a:expr),* $(,)?)) => {
+        match $mode {
+            Missing::None => $f::<$S, MNone, true>($($a),*),
+            Missing::Nan => $f::<$S, MNan, true>($($a),*),
+            Missing::NonFinite => $f::<$S, MNonFinite, true>($($a),*),
+            Missing::NoData(_) => $f::<$S, MNoData, true>($($a),*),
+        }
+    };
+}
+
+/// Bytes ahead of the block being loaded that direct reads prefetch in every frame. With the
+/// hardware prefetchers alone a median of 31 frames of 2048×2048 ran at 11 ns/px against
+/// 8 with this (quantiles and clipping gain similarly); 256 and 512 bytes tied, 1024 was
+/// slower. Skewed reads do not prefetch: more lines in flight per cache set is what they
+/// avoid, and prefetching there made the median 1.3x slower.
+const PREFETCH: usize = 512;
+
+#[inline(always)]
+unsafe fn prefetch(p: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(p as *const i8);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// Load full vectors at element offset `off` of frames `k0..k1` into `dst[k]`, normalize
+/// them, and return the OR of their missing-value masks. `sc`/`of` are the per-frame scale
+/// and offset (read only when `NORM`); `pf` prefetches [`PREFETCH`] bytes ahead.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn load_run<S: Vector, K: MissK, const NORM: bool>(
+    ptrs: *const *const S::E,
+    k0: usize,
+    k1: usize,
+    off: usize,
+    dst: *mut S,
+    sc: *const S::E,
+    of: *const S::E,
+    nd: S,
+    pf: bool,
+) -> S::M {
+    let mut mm = S::mask_none();
+    macro_rules! body {
+        ($pf:expr) => {
+            for k in k0..k1 {
+                let src = (*ptrs.add(k)).add(off);
+                if $pf {
+                    prefetch((src as *const u8).wrapping_add(PREFETCH));
+                }
+                let mut x = S::load(src);
+                if NORM {
+                    x = norm::<S>(x, *sc.add(k), *of.add(k));
+                }
+                mm = mm.or(K::mask(x, nd));
+                *dst.add(k) = x;
+            }
+        };
+    }
+    if pf {
+        body!(true)
+    } else {
+        body!(false)
+    }
+    mm
+}
+
+/// Replace the missing values of a block with +inf (the integer maximum) so they sort last,
+/// and return each lane's count of valid values. Four counters keyed by `k % 4` keep the
+/// dependency chains short; the counts are exact.
+#[inline(always)]
+unsafe fn fill_missing<S: Vector, K: MissK, const _NORM: bool>(bp: *mut S, n: usize, nd: S) -> S {
+    let one = S::splat(S::E::from_usize(1));
+    let big = S::splat(S::E::MAX);
+    let z = S::splat(S::E::ZERO);
+    let (mut c0, mut c1, mut c2, mut c3) = (z, z, z, z);
+    macro_rules! step {
+        ($c:ident, $k:expr) => {{
+            let k = $k;
+            let x = *bp.add(k);
+            let mm = K::mask(x, nd);
+            *bp.add(k) = S::select(mm, big, x);
+            $c = S::select(mm, $c.add(one), $c);
+        }};
+    }
+    let mut k = 0;
+    while k + 4 <= n {
+        step!(c0, k);
+        step!(c1, k + 1);
+        step!(c2, k + 2);
+        step!(c3, k + 3);
+        k += 4;
+    }
+    if k < n {
+        step!(c0, k);
+    }
+    if k + 1 < n {
+        step!(c1, k + 1);
+    }
+    if k + 2 < n {
+        step!(c2, k + 2);
+    }
+    S::splat(S::E::from_usize(n)).sub(c0.add(c1).add(c2.add(c3)))
+}
+
+#[inline(always)]
+fn is_float<E: Element>() -> bool {
+    TypeId::of::<E>() == TypeId::of::<f32>() || TypeId::of::<E>() == TypeId::of::<f64>()
+}
+
 /// NumPy's median of the pair of middle values, as f64 (exact in the result dtype).
 #[inline(always)]
 fn np_mid<E: Element>(a: E, b: E) -> f64 {
@@ -211,7 +404,8 @@ pub(crate) struct Blk<'a, S: Vector> {
     pub outs: &'a [OutRow],
     pub mask: &'a [*mut u8],
     pub mask_ps: isize,
-    /// 64-byte aligned scratch for `3 * n` vectors of the widest type.
+    /// 64-byte aligned scratch for `4 * n + 2` vectors of the widest type (a pair of 512-bit
+    /// vectors in a clip, 128 bytes).
     pub scratch: *mut u8,
 }
 
@@ -272,7 +466,7 @@ unsafe fn run_unit_in<A: crate::arch::Arch, S: crate::arch::SortVec, const SKEW:
     let mut tile: Vec<S> = if job.staged { vec![S::splat(S::E::ZERO); n * ts / l] } else { vec![] };
     let tile_e = tile.as_mut_ptr() as *mut S::E;
     let mut ptrs: Vec<*const S::E> = vec![core::ptr::null(); n];
-    let mut scratch_v: Vec<u8> = vec![0u8; 3 * n * 64 + 64];
+    let mut scratch_v: Vec<u8> = vec![0u8; (4 * n + 2) * SCRATCH_VEC + 64];
     let scratch = {
         let p = scratch_v.as_mut_ptr();
         p.add(p.align_offset(64))
@@ -283,6 +477,13 @@ unsafe fn run_unit_in<A: crate::arch::Arch, S: crate::arch::SortVec, const SKEW:
         .norm
         .as_ref()
         .map(|(s, o)| (s.iter().map(|&x| S::E::from_f64(x)).collect(), o.iter().map(|&x| S::E::from_f64(x)).collect()));
+
+    let has_norm = scale_off.is_some();
+    let (sc, of): (*const S::E, *const S::E) = match &scale_off {
+        Some((s, o)) => (s.as_ptr(), o.as_ptr()),
+        None => (core::ptr::null(), core::ptr::null()),
+    };
+    let nd: S = nodata_vec::<S>(job.missing);
 
     // Skewed reads (frames whose starts share cache-set bits). Frames are split into `ng`
     // contiguous groups of `gw`; group g is read g cache lines ahead of the block being sorted,
@@ -306,15 +507,11 @@ unsafe fn run_unit_in<A: crate::arch::Arch, S: crate::arch::SortVec, const SKEW:
             let (g, j, head) = ($g, $j, $head);
             let slot = j & (rr - 1);
             let sb = rp.add(slot * sstride);
-            let mut mm = S::mask_none();
-            for k in g * gw..((g + 1) * gw).min(n) {
-                let mut x = S::load(ptrs.get_unchecked(k).add(head + j * l));
-                if let Some((s, o)) = &scale_off {
-                    x = norm::<S>(x, *s.get_unchecked(k), *o.get_unchecked(k));
-                }
-                mm = mm.or(miss_mask(x, job.missing));
-                *sb.add(k) = x;
-            }
+            let mm = by_missing!(
+                job.missing,
+                has_norm,
+                load_run::<S>(ptrs.as_ptr(), g * gw, ((g + 1) * gw).min(n), head + j * l, sb, sc, of, nd, false)
+            );
             *mp.add(slot) = (*mp.add(slot)).or(mm);
         }};
     }
@@ -354,7 +551,10 @@ unsafe fn run_unit_in<A: crate::arch::Arch, S: crate::arch::SortVec, const SKEW:
             let full = lanes == l || job.staged;
             let blk_p = t0 + b;
             if job.kern.streaming() {
-                streaming::<S>(job, &ptrs, b, lanes, full, &mut pad, &scale_off, &outs, blk_p);
+                by_missing_k!(
+                    job.missing,
+                    streaming::<S>(nd, job, &ptrs, b, lanes, full, &mut pad, &scale_off, &outs, blk_p)
+                );
                 b += lanes;
                 continue;
             }
@@ -371,16 +571,19 @@ unsafe fn run_unit_in<A: crate::arch::Arch, S: crate::arch::SortVec, const SKEW:
                 anym = *mp.add(slot);
                 *mp.add(slot) = S::mask_none();
                 rp.add(slot * sstride)
+            } else if full {
+                anym = by_missing!(
+                    job.missing,
+                    has_norm,
+                    load_run::<S>(ptrs.as_ptr(), 0, n, b, buf.as_mut_ptr(), sc, of, nd, !job.staged)
+                );
+                buf.as_mut_ptr()
             } else {
                 for k in 0..n {
-                    let mut x = if full {
-                        S::load(ptrs[k].add(b))
-                    } else {
-                        for i in 0..lanes {
-                            pad[i] = *ptrs[k].add(b + i);
-                        }
-                        S::load(pad.as_ptr())
-                    };
+                    for i in 0..lanes {
+                        pad[i] = *ptrs[k].add(b + i);
+                    }
+                    let mut x = S::load(pad.as_ptr());
                     if let Some((s, o)) = &scale_off {
                         x = norm::<S>(x, s[k], o[k]);
                     }
@@ -393,17 +596,11 @@ unsafe fn run_unit_in<A: crate::arch::Arch, S: crate::arch::SortVec, const SKEW:
             if !raw.is_empty() {
                 core::ptr::copy_nonoverlapping(bp, raw.as_mut_ptr(), n);
             }
-            let mut m = S::splat(S::E::from_usize(n));
-            if any_missing {
-                let one = S::splat(S::E::from_usize(1));
-                let big = S::splat(S::E::MAX);
-                for k in 0..n {
-                    let x = *bp.add(k);
-                    let mm = miss_mask(x, job.missing);
-                    *bp.add(k) = S::select(mm, big, x);
-                    m = S::select(mm, m.sub(one), m);
-                }
-            }
+            let m = if any_missing {
+                by_missing_k!(job.missing, fill_missing::<S>(bp, n, nd))
+            } else {
+                S::splat(S::E::from_usize(n))
+            };
             let plan = if any_missing && job.kern.per_lane_ranks() { &job.net_full } else { &job.net_fast };
             S::apply_net(bp, plan);
             let blk = Blk {
@@ -497,7 +694,8 @@ unsafe fn stage<S: Vector>(
 #[cfg_attr(not(target_family = "wasm"), inline(always))]
 #[cfg_attr(target_family = "wasm", inline(never))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn streaming<S: Vector>(
+unsafe fn streaming<S: Vector, K: MissK, const NORM: bool>(
+    nd: S,
     job: &Job,
     ptrs: &[*const S::E],
     b: usize,
@@ -522,8 +720,10 @@ unsafe fn streaming<S: Vector>(
                 }
                 S::load($pad.as_ptr())
             };
-            if let Some((s, o)) = scale_off {
-                x = norm::<S>(x, *s.get_unchecked(k), *o.get_unchecked(k));
+            if NORM {
+                if let Some((s, o)) = scale_off {
+                    x = norm::<S>(x, *s.get_unchecked(k), *o.get_unchecked(k));
+                }
             }
             x
         }};
@@ -539,10 +739,10 @@ unsafe fn streaming<S: Vector>(
             let mut seen_valid = S::mask_none();
             for k in 0..n {
                 let x = load!(k, pad);
-                let mm = miss_mask(x, job.missing);
+                let mm = K::mask(x, nd);
                 seen_missing = seen_missing.or(mm);
                 if omit {
-                    seen_valid = seen_valid.or(miss_mask(x, job.missing).not());
+                    seen_valid = seen_valid.or(K::mask(x, nd).not());
                     mn = mn.min(S::select(mm, hi_fill, x));
                     mx = mx.max(S::select(mm, lo_fill, x));
                 } else {
@@ -575,7 +775,7 @@ unsafe fn streaming<S: Vector>(
             for k in 0..n {
                 let x = load!(k, pad);
                 let kv = S::splat(S::E::from_usize(k));
-                let mm = miss_mask(x, job.missing);
+                let mm = K::mask(x, nd);
                 if k == 0 && !omit {
                     best = x;
                     idx = kv;
@@ -637,6 +837,9 @@ unsafe fn epilogue<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, blk
         Kern::Select { ranks } => {
             let fill = fill_value(job);
             for (j, &r) in ranks.iter().enumerate() {
+                if !blk.any_missing && put_vec(&blk.outs[j], blk.p, *blk.buf.add(r), lanes) {
+                    continue;
+                }
                 lanes_f64(*blk.buf.add(r), &mut vals);
                 if blk.any_missing {
                     for i in 0..lanes {
@@ -651,6 +854,18 @@ unsafe fn epilogue<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, blk
         Kern::Median { omit } => {
             // np.nanmedian on 2-D+ input goes through np.ma.median, which averages the
             // middle value with itself for odd counts: (x + x) / 2 (inf near FLT_MAX).
+            if !blk.any_missing && is_float::<S::E>() {
+                // np_mid in the data's own dtype, lane-wise: (a + b) * 0.5
+                let hi = *blk.buf.add(n / 2);
+                let v = if n % 2 == 1 && !omit {
+                    hi
+                } else {
+                    (*blk.buf.add((n - 1) / 2)).add(hi).mul(S::splat(S::E::from_f64(0.5)))
+                };
+                if put_vec(&blk.outs[0], blk.p, v, lanes) {
+                    return;
+                }
+            }
             if !blk.any_missing || !omit {
                 let mut lo = [S::E::ZERO; MAXL];
                 let mut hi = [S::E::ZERO; MAXL];
@@ -672,6 +887,18 @@ unsafe fn epilogue<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, blk
                         }
                     }
                 }
+            } else if is_float::<S::E>() {
+                // Per-lane ranks (m - 1) / 2 and m / 2 (truncated by the gather), every lane at
+                // once; (m - 1) / 2 == m / 2 for odd m: np.ma.median's (x + x) / 2.
+                let half = S::splat(S::E::from_f64(0.5));
+                let z = S::splat(S::E::ZERO);
+                let lo = S::gather_rank(blk.buf, blk.m.sub(S::splat(S::E::from_usize(1))).max(z).mul(half));
+                let hi = S::gather_rank(blk.buf, blk.m.mul(half));
+                let v = S::select(blk.m.eq(z), S::splat(S::E::from_f64(f64::NAN)), lo.add(hi).mul(half));
+                if put_vec(&blk.outs[0], blk.p, v, lanes) {
+                    return;
+                }
+                lanes_f64(v, &mut vals);
             } else {
                 for i in 0..lanes {
                     let m = ms[i];
@@ -686,6 +913,9 @@ unsafe fn epilogue<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, blk
             for (j, tab) in tabs.iter().enumerate() {
                 if !blk.any_missing || !omit {
                     match tab[n] {
+                        QIdx::Take(i0) if !blk.any_missing && put_vec(&blk.outs[j], blk.p, *blk.buf.add(i0), lanes) => {
+                            continue;
+                        }
                         QIdx::Take(i0) => lanes_f64(*blk.buf.add(i0), &mut vals),
                         QIdx::Lerp { i0, i1, t } => {
                             let mut a = [0f64; MAXL];
@@ -822,13 +1052,7 @@ unsafe fn epilogue<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, blk
             argrank::<S>(job, blk, *rank, *omit, &ms, &mut vals);
             put(&blk.outs[0], blk.p, &vals, lanes);
         }
-        Kern::Clip(plan) => {
-            if plan.f32 {
-                crate::clip::clip_block::<S, A::F32>(job, plan, blk, &ms);
-            } else {
-                crate::clip::clip_block::<S, A::F64>(job, plan, blk, &ms);
-            }
-        }
+        Kern::Clip(plan) => S::clip(job, plan, blk, &ms),
         Kern::MinMax { .. } | Kern::Arg { .. } => unreachable!(),
     }
 }

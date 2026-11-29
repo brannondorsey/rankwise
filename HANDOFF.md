@@ -184,6 +184,16 @@ Each has a recommendation; go ahead with it unless Brannon says otherwise.
   features: a closure in the skewed-read loop made it 3× slower. Use `macro_rules!` for
   per-block helpers. A runtime branch in the block loop cost the direct path 6%; the skewed
   path is a separate `const SKEW: bool` instantiation.
+* **No runtime `match` inside per-frame loops.** `match job.missing` inside the load loop
+  compiled to a jump table per frame (three taken branches per frame with the normalization
+  check), about as costly as the loads; `by_missing!` in `engine.rs` resolves the mode once
+  per block. Likewise, calls from AVX-512 code into helpers LLVM left out of line (iterator
+  adapters, `copy_from_slice`) cost a `vzeroupper` and a spill of every live register: use
+  indexed loops in kernels.
+* **Build time grows with the per-ISA block loop.** Everything inlined into `run_avx512` & co.
+  is one huge LLVM function; adding the paired clip code to it took the build from ~6 to
+  20+ minutes. Kernels big enough to amortize a call per block (networks, clipping) are
+  separate `#[target_feature]` functions per vector type (`SortVec`).
 * **Measure with interleaved rounds.** This VM's noise comes in bursts of seconds; `stride.py`
   and `sweep.py` alternate configurations within rounds and keep each one's best. A/B two
   builds with two `stridebench` binaries in the same loop.

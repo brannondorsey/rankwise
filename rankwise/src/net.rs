@@ -154,6 +154,17 @@ unsafe fn interp<V: Vector>(b: *mut V, net: &[Comparator]) {
     }
 }
 
+/// Run an interpreted (or trivial) plan, such as the bitonic merger, without instantiating
+/// the unrolled networks for `V`.
+#[inline(always)]
+pub unsafe fn apply_interp<V: Vector>(b: *mut V, plan: &NetPlan) {
+    match plan {
+        NetPlan::Trivial => {}
+        NetPlan::Interp(net) => interp(b, net),
+        _ => unreachable!("only interpreted plans run on paired vectors"),
+    }
+}
+
 /// Run `plan` on the `n` vectors at `b`.
 #[inline(always)]
 pub unsafe fn apply<V: Vector>(b: *mut V, plan: &NetPlan) {
