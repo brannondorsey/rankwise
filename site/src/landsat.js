@@ -147,8 +147,8 @@ export async function initLandsat() {
   });
 
   miniRace($("#ls-race"), [
-    { tool: "rankwise · uint16, nodata=0", s: 0.231, rw: true },
-    { tool: "Bottleneck nanmedian", s: 4.91 },
-    { tool: "NumPy nanmedian", s: 20.6 },
+    { tool: "rankwise · uint16, nodata=0", s: 0.211, rw: true },
+    { tool: "Bottleneck nanmedian", s: 5.18 },
+    { tool: "NumPy nanmedian", s: 24.5 },
   ], "median of 90 × 2048² · 65% cloud");
 }

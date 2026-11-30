@@ -15,12 +15,12 @@ original handoff (Brannon has it; its §4 facts are all folded into [docs/confor
    astropy/Siril/PixInsight presets, NaN and `nodata`, f32/f64/u16 (u8 widened), any axis or
    frame lists, n ≤ 512, AVX-512/AVX2/NEON/portable chosen at runtime. Rust crate, C ABI +
    header, abi3 Python wheel. 1,178 conformance tests pass on every ISA.
-2. **Speed (one core, AVX-512, vs the fastest alternative):** sigma clip 15×, median 21×
-   (31 × 2048²); ≥ 5.8× at every depth 8–511; real GEFS quantiles 72×; real Landsat uint16
-   nodata median 21×; end to end with FITS reads 8–10×. Targets were ≥ 5×.
+2. **Speed (one core, AVX-512, vs the fastest alternative):** sigma clip 20×, median 22×
+   (31 × 2048²); ≥ 7.2× at every depth 8–511; real GEFS quantiles 76×; real Landsat uint16
+   nodata median 25×; end to end with FITS reads 8–13×. Targets were ≥ 5×.
 3. **Real-data validation done:** CCD calibration frames (3 × 16.8 Mpx stacks) give masks
    identical to astropy and ccdproc on every pixel; Siril 1.2.1 presets match except exact
-   ties (documented, `precision="f32"` reproduces them). Power-of-two strides: 1.02–1.21× of
+   ties (documented, `precision="f32"` reproduces them). Power-of-two strides: 1.07–1.29× of
    padded frames at every depth (was up to 1.92×).
 4. **Before 0.1.0 can ship** (§4): validation against Siril 1.4 / DSS / PixInsight on real
    light frames, desktop CPUs (Zen 4/5, AVX2-only Intel, Apple M), the PCL license check, a
@@ -132,7 +132,7 @@ Each has a recommendation; go ahead with it unless Brannon says otherwise.
 |---|---|---|---|
 | 1 | **M7 validation on real light frames** | Done on real calibration frames (`bench/ccd_real.py`: astropy and ccdproc identical, Siril 1.2.1 presets per docs/presets.md). Not done: real registered light frames, Siril 1.4, DSS, PixInsight. | Get a registered light set from Brannon; extend `bench/ccd_real.py` (it already drives `siril-cli` with `-rejmaps`). |
 | 2 | **Desktop CPUs** | All numbers are from one 2.1 GHz Xeon cloud VM with bursty noise (back-to-back runs vary 11–16 ns/px). | Run `bench/run_all.sh` on Zen 4/5, an AVX2-only Intel and an Apple M chip; commit each JSON with its machine block; extend `report.py` to show a per-CPU table. |
-| 3 | **Power-of-two strides** | Fixed for NumPy's 2 MiB pages: skewed reads (8–47 frames) and staging (48+) give 1.02–1.21× of padded frames (`bench/stride.py`, design.md). With 4 KiB pages a 1.3× gap at 31 frames remains, cause unknown (no perf counters on the VM). | Profile the 4 KiB case on a machine with `perf` (L1 vs L2 vs 4K aliasing); `cargo run --release --example stridebench -- 31 1024 0 auto 0` reproduces it. |
+| 3 | **Power-of-two strides** | Fixed for NumPy's 2 MiB pages: skewed reads (8–47 frames) and staging (48+) give 1.07–1.29× of padded frames (`bench/stride.py`, design.md). With 4 KiB pages a 1.3× gap at 31 frames remains, cause unknown (no perf counters on the VM). | Profile the 4 KiB case on a machine with `perf` (L1 vs L2 vs 4K aliasing); `cargo run --release --example stridebench -- 31 1024 0 auto 0` reproduces it. |
 | 4 | **Landsat** | Done with real data via Microsoft Planetary Computer (no AWS credentials needed). | — |
 | 5 | **End-to-end with file reads** | Done (`bench/e2e.py`): reading 31 FITS files takes 0.11 s, more than rankwise's median. | A faster reader (fitsio, or memory-mapped native-endian files) would show more of the kernel's gain. |
 | 6 | **Siril presets** | sigma, median-sigma, percentile identical on synthetic data; on real frames one exact tie per 16.8 Mpx stack goes the other way in f64 (Siril computes in float32; `precision="f32"` matches every pixel). Winsorized 99.8% at 10 frames, small-stack gap as documented. k-MAD (`rej a`) not reproduced; `preset="siril", method="mad"` raises. | Retest against Siril 1.4 before more black-box work. Do not read Siril source. |
@@ -184,6 +184,16 @@ Each has a recommendation; go ahead with it unless Brannon says otherwise.
   features: a closure in the skewed-read loop made it 3× slower. Use `macro_rules!` for
   per-block helpers. A runtime branch in the block loop cost the direct path 6%; the skewed
   path is a separate `const SKEW: bool` instantiation.
+* **No runtime `match` inside per-frame loops.** `match job.missing` inside the load loop
+  compiled to a jump table per frame (three taken branches per frame with the normalization
+  check), about as costly as the loads; `by_missing!` in `engine.rs` resolves the mode once
+  per block. Likewise, calls from AVX-512 code into helpers LLVM left out of line (iterator
+  adapters, `copy_from_slice`) cost a `vzeroupper` and a spill of every live register: use
+  indexed loops in kernels.
+* **Build time grows with the per-ISA block loop.** Everything inlined into `run_avx512` & co.
+  is one huge LLVM function; adding the paired clip code to it took the build from ~6 to
+  20+ minutes. Kernels big enough to amortize a call per block (networks, clipping) are
+  separate `#[target_feature]` functions per vector type (`SortVec`).
 * **Measure with interleaved rounds.** This VM's noise comes in bursts of seconds; `stride.py`
   and `sweep.py` alternate configurations within rounds and keep each one's best. A/B two
   builds with two `stridebench` binaries in the same loop.

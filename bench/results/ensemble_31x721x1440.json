@@ -11,7 +11,7 @@
    "scalar"
   ],
   "python": "3.13.18",
-  "date": "2026-11-08"
+  "date": "2026-11-29"
  },
  "members": 31,
  "grid": [
@@ -39,80 +39,80 @@
    "tool": "rankwise \u00b7 AVX-512",
    "kind": "quantile",
    "family": "rankwise",
-   "seconds": 0.016012889998819446,
-   "ns_per_cell": 15.423110262385814,
+   "seconds": 0.017007439000053637,
+   "ns_per_cell": 16.381028471310717,
    "identical_to_numpy": true
   },
   {
    "tool": "rankwise \u00b7 AVX-512",
    "kind": "nanquantile",
    "family": "rankwise",
-   "seconds": 0.0287345489996369,
-   "ns_per_cell": 27.67621070237797,
+   "seconds": 0.032159180000007836,
+   "ns_per_cell": 30.97470719680212,
    "identical_to_numpy": true
   },
   {
    "tool": "rankwise \u00b7 AVX2",
    "kind": "quantile",
    "family": "rankwise",
-   "seconds": 0.02500366900130757,
-   "ns_per_cell": 24.08274483867658,
+   "seconds": 0.027269608999858974,
+   "ns_per_cell": 26.265226729714684,
    "identical_to_numpy": true
   },
   {
    "tool": "rankwise \u00b7 AVX2",
    "kind": "nanquantile",
    "family": "rankwise",
-   "seconds": 0.062178078000215464,
-   "ns_per_cell": 59.8879623210582,
+   "seconds": 0.053873929000019416,
+   "ns_per_cell": 51.88966809217466,
    "identical_to_numpy": true
   },
   {
    "tool": "rankwise \u00b7 scalar",
    "kind": "quantile",
    "family": "rankwise",
-   "seconds": 0.10159690999898885,
-   "ns_per_cell": 97.85493720044387,
+   "seconds": 0.08337875500001246,
+   "ns_per_cell": 80.3077852905036,
    "identical_to_numpy": true
   },
   {
    "tool": "rankwise \u00b7 scalar",
    "kind": "nanquantile",
    "family": "rankwise",
-   "seconds": 0.11582001600072545,
-   "ns_per_cell": 111.55418400439729,
+   "seconds": 0.09520988999997826,
+   "ns_per_cell": 91.70316111879552,
    "identical_to_numpy": true
   },
   {
    "tool": "NumPy 2.5 quantile",
    "kind": "quantile",
    "family": "competitor",
-   "seconds": 1.3323892619991966,
-   "ns_per_cell": 1283.3152854823516,
+   "seconds": 1.2512684670000453,
+   "ns_per_cell": 1205.1822960009683,
    "identical_to_numpy": true
   },
   {
    "tool": "NumPy 2.5 nanquantile",
    "kind": "nanquantile",
    "family": "competitor",
-   "seconds": 44.10598130499966,
-   "ns_per_cell": 42481.48915953889,
+   "seconds": 54.89192322700001,
+   "ns_per_cell": 52870.1680025813,
    "identical_to_numpy": true
   },
   {
    "tool": "numbagg 0.9 nanquantile",
    "kind": "nanquantile",
    "family": "competitor",
-   "seconds": 4.757230133000121,
-   "ns_per_cell": 4582.013920673564,
+   "seconds": 5.655169952000051,
+   "ns_per_cell": 5446.881214362817,
    "identical_to_numpy": false
   },
   {
    "tool": "fastnanquantile 0.0.2",
    "kind": "nanquantile",
    "family": "competitor",
-   "seconds": 0.8824862790006591,
-   "ns_per_cell": 849.9829316927292,
+   "seconds": 0.9677286649998678,
+   "ns_per_cell": 932.0857075434078,
    "identical_to_numpy": false
   }
  ]

@@ -167,6 +167,12 @@ impl Vector for F32x8 {
     unsafe fn mask_none() -> M32 {
         M32(_mm256_setzero_ps())
     }
+    #[inline(always)]
+    unsafe fn gather_rank_in(base: *const f32, idx: Self, stride: usize) -> Self {
+        let iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        let row = _mm256_mullo_epi32(_mm256_cvttps_epi32(idx.0), _mm256_set1_epi32(stride as i32));
+        F32x8(_mm256_i32gather_ps::<4>(base, _mm256_add_epi32(row, iota)))
+    }
 }
 impl FVector for F32x8 {
     #[inline(always)]
@@ -180,6 +186,10 @@ impl FVector for F32x8 {
     #[inline(always)]
     unsafe fn abs(self) -> Self {
         F32x8(_mm256_andnot_ps(_mm256_set1_ps(-0.0), self.0))
+    }
+    #[inline(always)]
+    unsafe fn trunc_rank(self) -> Self {
+        F32x8(_mm256_round_ps::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(self.0))
     }
 }
 
@@ -249,6 +259,12 @@ impl Vector for F64x4 {
     unsafe fn mask_none() -> M64 {
         M64(_mm256_setzero_pd())
     }
+    #[inline(always)]
+    unsafe fn gather_rank_in(base: *const f64, idx: Self, stride: usize) -> Self {
+        let iota = _mm_setr_epi32(0, 1, 2, 3);
+        let row = _mm_mullo_epi32(_mm256_cvttpd_epi32(idx.0), _mm_set1_epi32(stride as i32));
+        F64x4(_mm256_i32gather_pd::<8>(base, _mm_add_epi32(row, iota)))
+    }
 }
 impl FVector for F64x4 {
     #[inline(always)]
@@ -262,6 +278,10 @@ impl FVector for F64x4 {
     #[inline(always)]
     unsafe fn abs(self) -> Self {
         F64x4(_mm256_andnot_pd(_mm256_set1_pd(-0.0), self.0))
+    }
+    #[inline(always)]
+    unsafe fn trunc_rank(self) -> Self {
+        F64x4(_mm256_round_pd::<{ _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC }>(self.0))
     }
 }
 

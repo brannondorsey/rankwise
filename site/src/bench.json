@@ -3,15 +3,15 @@
  "median": [
   {
    "tool": "rankwise \u00b7 AVX-512",
-   "s": 0.07224292600039917
+   "s": 0.07163053200019931
   },
   {
    "tool": "rankwise \u00b7 AVX2",
-   "s": 0.11194906200034893
+   "s": 0.09514965399966968
   },
   {
    "tool": "rankwise \u00b7 scalar",
-   "s": 0.23478402199907578
+   "s": 0.24823198499962018
   },
   {
    "tool": "NumPy 2.5 median",
@@ -41,15 +41,15 @@
  "sigclip": [
   {
    "tool": "rankwise \u00b7 AVX-512",
-   "s": 0.2303276429993275
+   "s": 0.17522863600015626
   },
   {
    "tool": "rankwise \u00b7 AVX2",
-   "s": 0.29687760199885815
+   "s": 0.2628626099999565
   },
   {
    "tool": "rankwise \u00b7 scalar",
-   "s": 0.658424957000534
+   "s": 0.7481548379996639
   },
   {
    "tool": "reducers 0.4",
@@ -71,105 +71,105 @@
  "gefs": [
   {
    "tool": "rankwise \u00b7 AVX-512",
-   "s": 0.03200585299964587
+   "s": 0.029644228000051953
   },
   {
    "tool": "rankwise \u00b7 AVX2",
-   "s": 0.06151248099922668
+   "s": 0.047299145000124554
   },
   {
    "tool": "rankwise \u00b7 portable",
-   "s": 0.19160711699987587
+   "s": 0.11561046599990732
   },
   {
    "tool": "NumPy 2.5 quantile",
-   "s": 2.622759256999416
+   "s": 2.8476634280000326
   },
   {
    "tool": "numbagg 0.9 nanquantile",
-   "s": 12.01357231700058
+   "s": 11.021073928000078
   },
   {
    "tool": "fastnanquantile 0.0.2",
-   "s": 2.300162460998763
+   "s": 2.2384593400001904
   }
  ],
  "landsat": [
   {
    "tool": "rankwise \u00b7 AVX-512 (uint16, nodata=0)",
-   "s": 0.2314615169998433
+   "s": 0.21095766200005528
   },
   {
    "tool": "rankwise \u00b7 AVX2 (uint16, nodata=0)",
-   "s": 0.32489299299959384
+   "s": 0.285752434999722
   },
   {
    "tool": "rankwise \u00b7 portable (uint16, nodata=0)",
-   "s": 1.073586456999692
+   "s": 0.8970140639999045
   },
   {
    "tool": "NumPy 2.5 nanmedian (float32)",
-   "s": 20.555304363999312
+   "s": 24.461792609999975
   },
   {
    "tool": "Bottleneck 1.6 nanmedian (float32)",
-   "s": 4.910441232001176
+   "s": 5.177011882999977
   },
   {
    "tool": "numbagg 0.9 nanmedian (float32)",
-   "s": 20.736673694000274
+   "s": 22.45158827100022
   }
  ],
  "ensemble": [
   {
    "tool": "rankwise \u00b7 AVX-512",
    "kind": "quantile",
-   "s": 0.016012889998819446
+   "s": 0.017007439000053637
   },
   {
    "tool": "rankwise \u00b7 AVX-512",
    "kind": "nanquantile",
-   "s": 0.0287345489996369
+   "s": 0.032159180000007836
   },
   {
    "tool": "rankwise \u00b7 AVX2",
    "kind": "quantile",
-   "s": 0.02500366900130757
+   "s": 0.027269608999858974
   },
   {
    "tool": "rankwise \u00b7 AVX2",
    "kind": "nanquantile",
-   "s": 0.062178078000215464
+   "s": 0.053873929000019416
   },
   {
    "tool": "rankwise \u00b7 scalar",
    "kind": "quantile",
-   "s": 0.10159690999898885
+   "s": 0.08337875500001246
   },
   {
    "tool": "rankwise \u00b7 scalar",
    "kind": "nanquantile",
-   "s": 0.11582001600072545
+   "s": 0.09520988999997826
   },
   {
    "tool": "NumPy 2.5 quantile",
    "kind": "quantile",
-   "s": 1.3323892619991966
+   "s": 1.2512684670000453
   },
   {
    "tool": "NumPy 2.5 nanquantile",
    "kind": "nanquantile",
-   "s": 44.10598130499966
+   "s": 54.89192322700001
   },
   {
    "tool": "numbagg 0.9 nanquantile",
    "kind": "nanquantile",
-   "s": 4.757230133000121
+   "s": 5.655169952000051
   },
   {
    "tool": "fastnanquantile 0.0.2",
    "kind": "nanquantile",
-   "s": 0.8824862790006591
+   "s": 0.9677286649998678
   }
  ],
  "siril": [
@@ -187,10 +187,10 @@
  "sweep": [
   {
    "n": 8,
-   "rankwise_median": 2.774769781999087,
-   "rankwise_sigclip": 21.07170677181913,
-   "rankwise_avx2_median": 4.3206653602134715,
-   "rankwise_avx2_sigclip": 24.767447471402136,
+   "rankwise_median": 2.2111387252415904,
+   "rankwise_sigclip": 12.942136764192147,
+   "rankwise_avx2_median": 3.7879514694187657,
+   "rankwise_avx2_sigclip": 22.041533469935317,
    "reducers_median": 91.9259023676039,
    "reducers_sigclip": 186.60222148893234,
    "imcombiners_median": 82.68311023698627,
@@ -200,10 +200,10 @@
   },
   {
    "n": 15,
-   "rankwise_median": 5.3638668055799865,
-   "rankwise_sigclip": 28.320226670708326,
-   "rankwise_avx2_median": 7.6616191863054794,
-   "rankwise_avx2_sigclip": 32.59765911020618,
+   "rankwise_median": 4.045491218494096,
+   "rankwise_sigclip": 19.65416049961449,
+   "rankwise_avx2_median": 7.214674949910377,
+   "rankwise_avx2_sigclip": 29.48946666719854,
    "reducers_median": 205.42135524721783,
    "reducers_sigclip": 438.1766262051556,
    "imcombiners_median": 198.00897598301614,
@@ -213,10 +213,10 @@
   },
   {
    "n": 31,
-   "rankwise_median": 13.949680329264357,
-   "rankwise_sigclip": 53.6696138381948,
-   "rankwise_avx2_median": 24.04252243126681,
-   "rankwise_avx2_sigclip": 74.19288730776962,
+   "rankwise_median": 14.024441719051595,
+   "rankwise_sigclip": 39.07428646008487,
+   "rankwise_avx2_median": 19.66481208773296,
+   "rankwise_avx2_sigclip": 60.69969558670368,
    "reducers_median": 380.28204154931524,
    "reducers_sigclip": 838.9856233585041,
    "imcombiners_median": 357.2336626060657,
@@ -226,10 +226,10 @@
   },
   {
    "n": 63,
-   "rankwise_median": 54.6071538924664,
-   "rankwise_sigclip": 130.259592057147,
-   "rankwise_avx2_median": 68.26861381412085,
-   "rankwise_avx2_sigclip": 170.1974468235057,
+   "rankwise_median": 40.19014549286326,
+   "rankwise_sigclip": 84.88735198965148,
+   "rankwise_avx2_median": 60.37700271601526,
+   "rankwise_avx2_sigclip": 128.71701049813055,
    "reducers_median": 637.7931509003731,
    "reducers_sigclip": 1659.6939201359712,
    "imcombiners_median": 674.1894474030646,
@@ -239,10 +239,10 @@
   },
   {
    "n": 127,
-   "rankwise_median": 108.99358844802809,
-   "rankwise_sigclip": 284.37090015404067,
-   "rankwise_avx2_median": 173.6586589806688,
-   "rankwise_avx2_sigclip": 443.5397510538924,
+   "rankwise_median": 94.51301860759209,
+   "rankwise_sigclip": 220.7533454897173,
+   "rankwise_avx2_median": 148.53541564947835,
+   "rankwise_avx2_sigclip": 287.97913742117237,
    "reducers_median": 1195.1877965914875,
    "reducers_sigclip": 3714.316880225332,
    "imcombiners_median": 1198.3205614081448,
@@ -252,10 +252,10 @@
   },
   {
    "n": 255,
-   "rankwise_median": 265.56783580718167,
-   "rankwise_sigclip": 659.3738574971197,
-   "rankwise_avx2_median": 431.28032493552905,
-   "rankwise_avx2_sigclip": 1113.1983823787357,
+   "rankwise_median": 230.75494194006035,
+   "rankwise_sigclip": 508.5840072633144,
+   "rankwise_avx2_median": 383.3509092327283,
+   "rankwise_avx2_sigclip": 740.7021865839941,
    "reducers_median": 2273.029571533275,
    "reducers_sigclip": 8054.737010956132,
    "imcombiners_median": 2314.117645263111,
@@ -265,10 +265,10 @@
   },
   {
    "n": 511,
-   "rankwise_median": 761.7952966689628,
-   "rankwise_sigclip": 1815.9144268038717,
-   "rankwise_avx2_median": 1089.6913204185705,
-   "rankwise_avx2_sigclip": 2669.5202989587137,
+   "rankwise_median": 614.6341543196779,
+   "rankwise_sigclip": 1221.8565502170736,
+   "rankwise_avx2_median": 1042.6120119096106,
+   "rankwise_avx2_sigclip": 1716.002196312273,
    "reducers_median": 4454.372579574054,
    "reducers_sigclip": 17453.211434365414,
    "imcombiners_median": 5001.0973215094955,
@@ -281,26 +281,26 @@
   {
    "tool": "rankwise \u00b7 AVX-512",
    "op": "median",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 0.20896361999984947
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 0.21439037200025268
   },
   {
    "tool": "reducers 0.4",
    "op": "median",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 1.7271975280000333
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 1.6098889189997863
   },
   {
    "tool": "rankwise \u00b7 AVX-512",
    "op": "sigclip",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 0.35919167200154334
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 0.28566337999973257
   },
   {
    "tool": "reducers 0.4",
    "op": "sigclip",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 3.479830554999353
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 3.6016178030004085
   },
   {
    "tool": "Siril 1.2.1",

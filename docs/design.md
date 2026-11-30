@@ -103,11 +103,37 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
 ## Rejection
 
 `clip.rs` keeps per-lane rank bounds `[lo, hi)` into the sorted stack. Each pass computes the
-center (a lane-by-lane gather of the middle ranks), the spread (masked sums over the
-registers, two-pass std) and the bounds, then walks each lane's bounds inward from the ends
-(rejections are few, so this is usually zero or one step). Lanes stop independently; the
-block stops when every lane has. In astropy mode the last bounds are re-applied to every
+center (the middle ranks of every lane, fetched with one vector gather), the spread and the
+bounds, then walks each lane's bounds inward from the ends, one gather per step for all
+lanes (rejections are few, so this is usually zero or one step). Lanes stop independently;
+the block stops when every lane has. In astropy mode the last bounds are re-applied to every
 finite value, exactly as `astropy.stats.sigma_clip(..., axis=...)` builds its mask.
+
+* **Spread from anchored partial sums.** astropy's standard deviation does not re-sum the
+  stack every pass. One pass per block builds partial sums of `y = x - median` and `y²`
+  outward from the median rank, so the sum over any kept range `[lo, hi)` is
+  `P[hi] - P[lo]`: four gathers per pass instead of two masked passes over all `n`
+  registers. While the range keeps the median's ranks, both terms add only kept values, so
+  nothing cancels against a rejected outlier, and the shift is a kept value, so
+  `(median − mean)² ≤ cnt·σ²`: the second moment loses at most a factor of `cnt` in relative
+  precision. A lane whose range has dropped one of those values would cancel badly (the
+  median can sit far above a tight cluster that survives it), so it takes two-pass sums
+  for the rest of the clip. So does a lane with two values left: σ = 1 puts its bounds
+  exactly on them, and only two-pass sums round σ as astropy does. `cenfunc="mean"`
+  divides the range's sum once, as before.
+  Siril's convention keeps two-pass sums, whose float32 rounding is what reproduces
+  `siril-cli`. The combined mean is still the masked sum over the final range, in the same
+  order as before, so outputs only change where a decision does.
+* **Both halves at once.** With f64 statistics on f32 data a block's 16 lanes are two f64
+  vectors. A pass is a chain of dependent gathers, a division, a square root and compares,
+  so the two halves run as one `Pair` vector: two independent chains in one instruction
+  stream instead of one after the other. Each pass divides once (by the count, then
+  multiplies), because a 512-bit f64 division holds the divider about as long as the rest of
+  the pass.
+* **Its own function.** The clip kernel is a `#[target_feature]` function per vector type,
+  like the networks, rather than inlined into the per-ISA block loop, and only for the
+  (data, statistics) dtype pairs that can occur (`arch::ClipCompute`): the block loop already
+  holds every other kernel, and adding the rejection code to it multiplied the build time.
 
 Weighted means and the rejection map re-scan the unsorted block, still in L1: because every
 v0.1 rejection decides by value, "kept" is exactly `v_lo <= x <= v_hi`, so frame identity
@@ -120,8 +146,9 @@ benchmark).
 
 ## Memory layout, deep stacks and the power-of-two stride
 
-The direct path streams `n` frames at once, one cache line per frame per block. Two things
-break that:
+The direct path streams `n` frames at once, one cache line per frame per block, and
+prefetches every frame 512 bytes ahead: with the hardware prefetchers alone a median of 31
+frames of 2048×2048 ran at 11 ns/px, against 8 with the prefetch. Two things break that:
 
 * **Deep stacks.** More concurrent streams than the hardware prefetchers track leave the
   loads latency-bound. From 96 frames rankwise copies each frame's next run of pixels
@@ -148,11 +175,11 @@ break that:
   | Frames (1024×1024, 2 MiB pages) | 8 | 16 | 24 | 31 | 40 | 47 | 63 |
   |---|---|---|---|---|---|---|---|
   | median, previous build (direct reads) | 0.98 | 1.22 | 1.33 | 1.63 | 1.61 | 1.92 | 1.08 |
-  | median, skewed reads | 1.06 | 1.03 | 1.13 | 1.19 | 1.16 | 1.20 | 1.21 |
-  | sigma clip, skewed reads | 1.03 | 1.03 | 1.07 | 1.10 | 1.07 | 1.02 | 1.06 |
+  | median, skewed reads | 1.29 | 1.27 | 1.28 | 1.22 | 1.14 | 1.17 | 1.18 |
+  | sigma clip, skewed reads | 1.09 | 1.09 | 1.07 | 1.09 | 1.18 | 1.11 | 1.07 |
 
   (63 frames are staged in both builds.) Skewed reads of cache-resident data cost the same as
-  direct ones, so the remaining 2–21% is on the memory side (each ratio
+  direct ones, so the remaining 7–29% is on the memory side (each ratio
   is the best of four interleaved rounds on a noisy VM). With 4 KiB pages
   a 1.3× gap at 31 frames remains that skewing does not touch; its cause is not identified
   (no hardware counters on this VM). Padding frames by 64 bytes when you allocate them is

@@ -34,14 +34,14 @@ sigma clipping they sort and then run astropy's iteration.
 
 | Workload | Node 22: native | Node 22: WebAssembly | Bun 1.4: native | Bun 1.4: WebAssembly |
 |---|---|---|---|---|
-| Median, 31 × 1024² float32 | 24 ms, **35×** | 106 ms (46 zero-copy), 7.9× | 16 ms, **46×** | 66 ms, 11× |
-| Sigma-clipped mean, 31 × 1024² | 93 ms, **20×** | 191 ms (141), 9.6× | 62 ms, **20×** | 169 ms, 7.2× |
-| p10/p50/p90, 31 × 721×1440 | 35 ms, **37×** | 130 ms (127), 10× | 28 ms, **39×** | 91 ms, 12× |
-| Median, 90 × 512² uint16, 65% nodata | 25 ms, **18×** | 90 ms (88), 5.1× | 20 ms, **23×** | 40 ms, 12× |
+| Median, 31 × 1024² float32 | 14 ms, **51×** | 49 ms (43 zero-copy), 14× | 15 ms, **43×** | 50 ms, 13× |
+| Sigma-clipped mean, 31 × 1024² | 40 ms, **28×** | 173 ms (170), 6.4× | 48 ms, **25×** | 183 ms, 6.5× |
+| p10/p50/p90, 31 × 721×1440 | 24 ms, **37×** | 63 ms (53), 14× | 28 ms, **33×** | 74 ms, 12× |
+| Median, 90 × 512² uint16, 65% nodata | 23 ms, **20×** | 38 ms (36), 12× | 14 ms, **31×** | 39 ms, 11× |
 
 Each speedup is against the fastest JavaScript baseline for that workload on the same runtime.
 WebAssembly times in parentheses are for frames allocated in WebAssembly memory (`rw.alloc`),
-which skips the copy in. d3-array is 6–16× slower than the hand-written baselines: it takes
+which skips the copy in. d3-array is 6–15× slower than the hand-written baselines: it takes
 generic iterables. Full tables, including stack depths 4 to 511 for all three backends:
 `bench/results/js_node.log` and `js_bun.log`. This VM is noisy: an earlier run measured
 WebAssembly's streamed median at 75 ms and its sigma clip at 163 ms.

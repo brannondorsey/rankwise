@@ -165,7 +165,7 @@ async function start(root) {
   draw();
 
   miniRace($("#ab-race", root), [
-    { tool: "rankwise · AVX-512", s: 0.23, rw: true },
+    { tool: "rankwise · AVX-512", s: 0.175, rw: true },
     { tool: "astropy sigma_clip", s: 4.82 },
     { tool: "ccdproc Combiner · 1 pass", s: 9.54 },
   ], "σ-clip of 31 × 2048² · 3σ, ≤ 5 iterations");

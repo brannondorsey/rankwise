@@ -11,7 +11,7 @@
    "scalar"
   ],
   "python": "3.13.18",
-  "date": "2026-11-09"
+  "date": "2026-11-29"
  },
  "files": 31,
  "side": 2048,
@@ -27,26 +27,26 @@
   {
    "tool": "rankwise \u00b7 AVX-512",
    "op": "median",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 0.20896361999984947
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 0.21439037200025268
   },
   {
    "tool": "reducers 0.4",
    "op": "median",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 1.7271975280000333
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 1.6098889189997863
   },
   {
    "tool": "rankwise \u00b7 AVX-512",
    "op": "sigclip",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 0.35919167200154334
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 0.28566337999973257
   },
   {
    "tool": "reducers 0.4",
    "op": "sigclip",
-   "read_seconds": 0.11263447199962684,
-   "total_seconds": 3.479830554999353
+   "read_seconds": 0.12400552799999787,
+   "total_seconds": 3.6016178030004085
   },
   {
    "tool": "Siril 1.2.1",

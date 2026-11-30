@@ -4,14 +4,69 @@
 //! enabled; the generic kernels and the vector methods they call are `#[inline(always)]`,
 //! so they compile into these functions with the right instructions.
 
-use crate::engine::{self, Job, Unit};
+use crate::clip::ClipPlan;
+use crate::engine::{self, Blk, Job, Unit, MAXL};
 use crate::net::{self, NetPlan};
+use crate::simd::pair::Pair;
 use crate::simd::{FVector, Isa, Vector};
 use crate::spec::DType;
 
 /// A vector type that can run comparator networks.
 pub(crate) trait SortVec: Vector {
     unsafe fn apply_net(b: *mut Self, plan: &NetPlan);
+    /// Reject, combine and write one sorted block. Like the networks, this is its own
+    /// function per vector type rather than inlined into the per-ISA block loop, which keeps
+    /// that function (and its compile time) from growing with every rejection algorithm.
+    unsafe fn clip(job: &Job, plan: &ClipPlan, blk: &Blk<Self>, ms: &[usize; MAXL]);
+}
+
+impl<V: SortVec> SortVec for Pair<V> {
+    #[inline(always)]
+    unsafe fn apply_net(b: *mut Self, plan: &NetPlan) {
+        net::apply_interp::<Self>(b, plan)
+    }
+    unsafe fn clip(_: &Job, _: &ClipPlan, _: &Blk<Self>, _: &[usize; MAXL]) {
+        unreachable!("paired vectors only run inside a clip")
+    }
+}
+
+/// The clip instances a sort dtype can reach, so no other (sort, compute) pair is compiled.
+/// Statistics narrower than the sort vector run in pairs (f64 statistics on f32 or u16
+/// data), so two independent dependency chains share the instruction stream.
+pub(crate) trait ClipCompute: crate::simd::Element {
+    unsafe fn clip<S: SortVec<E = Self>, A: Arch>(job: &Job, plan: &ClipPlan, blk: &Blk<S>, ms: &[usize; MAXL]);
+}
+impl ClipCompute for f32 {
+    #[inline(always)]
+    unsafe fn clip<S: SortVec<E = f32>, A: Arch>(job: &Job, plan: &ClipPlan, blk: &Blk<S>, ms: &[usize; MAXL]) {
+        if plan.f32 {
+            crate::clip::clip_block::<S, A::F32>(job, plan, blk, ms)
+        } else {
+            crate::clip::clip_block::<S, Pair<A::F64>>(job, plan, blk, ms)
+        }
+    }
+}
+impl ClipCompute for f64 {
+    #[inline(always)]
+    unsafe fn clip<S: SortVec<E = f64>, A: Arch>(job: &Job, plan: &ClipPlan, blk: &Blk<S>, ms: &[usize; MAXL]) {
+        // f32 precision needs f32 data (plan.rs), so this is the only instance
+        crate::clip::clip_block::<S, A::F64>(job, plan, blk, ms)
+    }
+}
+impl ClipCompute for u16 {
+    #[inline(always)]
+    unsafe fn clip<S: SortVec<E = u16>, A: Arch>(job: &Job, plan: &ClipPlan, blk: &Blk<S>, ms: &[usize; MAXL]) {
+        crate::clip::clip_block::<S, Pair<A::F64>>(job, plan, blk, ms)
+    }
+}
+
+/// `clip_block` for sort vector `S` in the precision the plan asks for.
+#[inline(always)]
+unsafe fn clip_in<S: SortVec, A: Arch>(job: &Job, plan: &ClipPlan, blk: &Blk<S>, ms: &[usize; MAXL])
+where
+    S::E: ClipCompute,
+{
+    <S::E as ClipCompute>::clip::<S, A>(job, plan, blk, ms)
 }
 
 /// The three vector types of one ISA.
@@ -25,6 +80,7 @@ pub(crate) struct ScalarArch;
 mod scalar_impl {
     use super::*;
     use crate::simd::scalar::{F32s, F64s, U16s};
+    type ThisArch = ScalarArch;
     impl Arch for ScalarArch {
         type F32 = F32s;
         type F64 = F64s;
@@ -36,6 +92,10 @@ mod scalar_impl {
                 #[inline(never)]
                 unsafe fn apply_net(b: *mut Self, plan: &NetPlan) {
                     net::apply::<Self>(b, plan)
+                }
+                #[inline(never)]
+                unsafe fn clip(job: &Job, plan: &ClipPlan, blk: &Blk<Self>, ms: &[usize; MAXL]) {
+                    clip_in::<Self, ThisArch>(job, plan, blk, ms)
                 }
             }
         };
@@ -72,18 +132,29 @@ mod x86 {
     }
 
     macro_rules! entries {
-        ($feat:literal, $arch:ty, $net:ident, $run:ident, $( $v:ty => $dt:path ),* ) => {
+        ($feat:literal, $arch:ty, $net:ident, $clip:ident, $run:ident, $( $v:ty => $dt:path ),* ) => {
             $(
                 impl SortVec for $v {
                     #[inline(always)]
                     unsafe fn apply_net(b: *mut Self, plan: &NetPlan) {
                         $net::<$v>(b, plan)
                     }
+                    #[inline(always)]
+                    unsafe fn clip(job: &Job, plan: &ClipPlan, blk: &Blk<Self>, ms: &[usize; MAXL]) {
+                        $clip::<$v>(job, plan, blk, ms)
+                    }
                 }
             )*
             #[target_feature(enable = $feat)]
             unsafe fn $net<V: Vector>(b: *mut V, plan: &NetPlan) {
                 net::apply::<V>(b, plan)
+            }
+            #[target_feature(enable = $feat)]
+            unsafe fn $clip<V: SortVec>(job: &Job, plan: &ClipPlan, blk: &Blk<V>, ms: &[usize; MAXL])
+            where
+                V::E: ClipCompute,
+            {
+                clip_in::<V, $arch>(job, plan, blk, ms)
             }
             #[target_feature(enable = $feat)]
             pub(crate) unsafe fn $run(job: &Job, u: Unit) {
@@ -94,9 +165,9 @@ mod x86 {
             }
         };
     }
-    entries!("avx2", Avx2Arch, net_avx2, run_avx2,
+    entries!("avx2", Avx2Arch, net_avx2, clip_avx2, run_avx2,
         F32x8 => DType::F32, F64x4 => DType::F64, U16x16 => DType::U16);
-    entries!("avx512f,avx512bw,avx512dq,avx512vl", Avx512Arch, net_avx512, run_avx512,
+    entries!("avx512f,avx512bw,avx512dq,avx512vl", Avx512Arch, net_avx512, clip_avx512, run_avx512,
         F32x16 => DType::F32, F64x8 => DType::F64, U16x32 => DType::U16);
 }
 
@@ -105,6 +176,7 @@ mod arm {
     use super::*;
     use crate::simd::neon::{F32x4, F64x2, U16x8};
     pub(crate) struct NeonArch;
+    type ThisArch = NeonArch;
     impl Arch for NeonArch {
         type F32 = F32x4;
         type F64 = F64x2;
@@ -116,6 +188,10 @@ mod arm {
                 #[inline(never)]
                 unsafe fn apply_net(b: *mut Self, plan: &NetPlan) {
                     net::apply::<Self>(b, plan)
+                }
+                #[inline(never)]
+                unsafe fn clip(job: &Job, plan: &ClipPlan, blk: &Blk<Self>, ms: &[usize; MAXL]) {
+                    clip_in::<Self, ThisArch>(job, plan, blk, ms)
                 }
             }
         };
@@ -137,6 +213,7 @@ mod wasm {
     use super::*;
     use crate::simd::wasm::{F32x4, F64x2, U16x8};
     pub(crate) struct Simd128Arch;
+    type ThisArch = Simd128Arch;
     impl Arch for Simd128Arch {
         type F32 = F32x4;
         type F64 = F64x2;
@@ -148,6 +225,10 @@ mod wasm {
                 #[inline(never)]
                 unsafe fn apply_net(b: *mut Self, plan: &NetPlan) {
                     net::apply::<Self>(b, plan)
+                }
+                #[inline(never)]
+                unsafe fn clip(job: &Job, plan: &ClipPlan, blk: &Blk<Self>, ms: &[usize; MAXL]) {
+                    clip_in::<Self, ThisArch>(job, plan, blk, ms)
                 }
             }
         };

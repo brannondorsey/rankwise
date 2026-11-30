@@ -5,6 +5,7 @@
 //! generic code with those types. All methods are `#[inline(always)]`, so the intrinsics end up
 //! inside the entry point that enables their target feature.
 
+pub mod pair;
 pub mod scalar;
 
 #[cfg(target_arch = "x86_64")]
@@ -144,6 +145,27 @@ pub trait Vector: Copy + 'static {
     /// Lanes holding NaN or ±inf (always false for integers).
     unsafe fn nonfinite_mask(self) -> Self::M;
     unsafe fn mask_none() -> Self::M;
+
+    /// Lane `i` of the vector at rank `idx[i]` of the buffer of vectors at `buf`, for every
+    /// lane at once. `idx` holds small non-negative ranks as floats, within the buffer; a
+    /// fractional rank truncates toward zero.
+    #[inline(always)]
+    unsafe fn gather_rank(buf: *const Self, idx: Self) -> Self {
+        Self::gather_rank_in(buf as *const Self::E, idx, Self::L)
+    }
+
+    /// `out[i] = base[idx[i] * stride + i]`: [`FVector::gather_rank`] over a buffer whose
+    /// rows are `stride` elements apart (a power of two, at least `L`).
+    #[inline(always)]
+    unsafe fn gather_rank_in(base: *const Self::E, idx: Self, stride: usize) -> Self {
+        let mut a = [Self::E::ZERO; 32];
+        idx.store(a.as_mut_ptr());
+        let mut r = [Self::E::ZERO; 32];
+        for i in 0..Self::L {
+            r[i] = *base.add(a[i].to_usize() * stride + i);
+        }
+        Self::load(r.as_ptr())
+    }
 }
 
 /// Floating-point lanes.
@@ -151,6 +173,23 @@ pub trait FVector: Vector {
     unsafe fn div(self, o: Self) -> Self;
     unsafe fn sqrt(self) -> Self;
     unsafe fn abs(self) -> Self;
+
+    /// `m ? self + x : self`, lane by lane (one masked add on AVX-512).
+    #[inline(always)]
+    unsafe fn add_masked(self, m: Self::M, x: Self) -> Self {
+        Self::select(m, self.add(x), self)
+    }
+
+    /// Lanes truncated toward zero. Only called on small non-negative values (ranks).
+    #[inline(always)]
+    unsafe fn trunc_rank(self) -> Self {
+        let mut a = [Self::E::ZERO; 32];
+        self.store(a.as_mut_ptr());
+        for x in a.iter_mut().take(Self::L) {
+            *x = Self::E::from_usize(x.to_usize());
+        }
+        Self::load(a.as_ptr())
+    }
 }
 
 /// The instruction sets rankwise can dispatch to. More may be added in minor releases, so

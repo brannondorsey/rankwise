@@ -191,9 +191,9 @@ export async function initWeather() {
   });
 
   miniRace($("#wx-race"), [
-    { tool: "rankwise · AVX-512", s: 0.032, rw: true },
-    { tool: "fastnanquantile", s: 2.3 },
-    { tool: "NumPy quantile", s: 2.62 },
+    { tool: "rankwise · AVX-512", s: 0.0296, rw: true },
+    { tool: "fastnanquantile", s: 2.24 },
+    { tool: "NumPy quantile", s: 2.85 },
   ], "p10 · p50 · p90 of 31 × 81 × 121 × 257");
 }
 

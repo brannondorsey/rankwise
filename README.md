@@ -8,7 +8,7 @@ one SIMD lane per slice, sorted by branch-free networks, with results identical 
 <p align="center"><sub>40 synthetic 30 s subs (1800×1200 RGB) with five satellite trails, an airplane, a meteor, cosmic rays and hot pixels,<br>stacked by <code>rankwise.sigma_clip_mean</code> in 1.1 s on one core, full rejection map included.<br>Every rejection decision is identical to astropy's.</sub></p>
 
 <p align="center">
-<b>15× faster sigma clipping</b> · <b>21× faster medians</b> · <b>72× faster ensemble quantiles</b> · <b>21× faster cloud-free composites</b><br>
+<b>20× faster sigma clipping</b> · <b>22× faster medians</b> · <b>76× faster ensemble quantiles</b> · <b>25× faster cloud-free composites</b><br>
 <sub>than the fastest open-source alternative, per core · quantiles on real NOAA GEFS data, composites on real Landsat scenes · <a href="docs/benchmarks.md">benchmarks</a></sub>
 </p>
 
@@ -127,7 +127,7 @@ and every result checked against its reference ([method and full tables](docs/be
 </picture>
 
 Reading the data does not hide the gain: with 31 FITS files read from the page cache first
-(0.11 s), rankwise's median takes 0.21 s end to end against 1.7 s for reducers and 2.7 s for
+(0.12 s), rankwise's median takes 0.21 s end to end against 1.6 s for reducers and 2.7 s for
 Siril, which does its own reading (`bench/e2e.py`).
 
 Reproduce: `taskset -c 1 python bench/astro.py`, `bench/sweep.py`, `bench/ensemble.py`,
@@ -162,7 +162,7 @@ to 3.4 e⁻. The rejection map shows what was removed:
 
 One GEFS run over the contiguous US, every member and lead time to 240 h, read from
 [dynamical.org](https://dynamical.org/catalog/noaa-gefs-forecast-35-day/) (CC BY 4.0):
-p10/p50/p90 of 2.5 million 31-member slices take 0.032 s on one core, bit-identical to `np.quantile`, against 2.3 s for fastnanquantile and 2.6 s for NumPy (`bench/gefs.py`).
+p10/p50/p90 of 2.5 million 31-member slices take 0.030 s on one core, bit-identical to `np.quantile`, against 2.2 s for fastnanquantile and 2.8 s for NumPy (`bench/gefs.py`).
 
 ### Satellite composites: real Landsat, uint16 with nodata
 
@@ -172,8 +172,8 @@ Every Landsat 8 and 9 acquisition of Seattle and Tacoma in 2023 and 2024 (90 sce
 Collection 2 surface reflectance via Microsoft Planetary Computer), with the pixels QA_PIXEL
 flags as cloud, cirrus or shadow set to the fill value 0: 65% of all values. rankwise works
 on the integers directly (`rw.median(scenes, axis=0, nodata=0)`, 32 lanes per AVX-512
-register): 0.23 s for the 2048×2048 red band on one core, identical to `np.nanmedian`,
-against 4.9 s for Bottleneck's float32 `nanmedian` (21×) and 21 s for NumPy
+register): 0.21 s for the 2048×2048 red band on one core, identical to `np.nanmedian`,
+against 5.2 s for Bottleneck's float32 `nanmedian` (25×) and 24 s for NumPy
 (`bench/landsat.py`).
 
 ## Correctness
@@ -255,7 +255,7 @@ The Node entry falls back to WebAssembly by itself when the addon is missing or 
 `rw.fallbackReason` says why. `init({ backend: "native" | "wasm" })` or `RANKWISE_BACKEND` forces a
 backend ([how the choice works](rankwise-js/README.md#backends-native-or-webassembly)).
 
-On one thread in Node, rankwise is **18–37× faster than the fastest JavaScript natively and 5–10×
+On one thread in Node, rankwise is **20–51× faster than the fastest JavaScript natively and 6–14×
 in WebAssembly** ([numbers and design](docs/javascript.md)):
 
 <picture>
