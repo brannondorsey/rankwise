@@ -118,7 +118,9 @@ finite value, exactly as `astropy.stats.sigma_clip(..., axis=...)` builds its ma
   `(median − mean)² ≤ cnt·σ²`: the second moment loses at most a factor of `cnt` in relative
   precision. A lane whose range has dropped one of those values would cancel badly (the
   median can sit far above a tight cluster that survives it), so it takes two-pass sums
-  for the rest of the clip. `cenfunc="mean"` divides the range's sum once, as before.
+  for the rest of the clip. So does a lane with two values left: σ = 1 puts its bounds
+  exactly on them, and only two-pass sums round σ as astropy does. `cenfunc="mean"`
+  divides the range's sum once, as before.
   Siril's convention keeps two-pass sums, whose float32 rounding is what reproduces
   `siril-cli`. The combined mean is still the masked sum over the final range, in the same
   order as before, so outputs only change where a decision does.

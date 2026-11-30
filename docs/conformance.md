@@ -91,10 +91,15 @@ Matching NumPy bit for bit meant reproducing some behaviours that are easy to mi
   stores `maxiters or np.inf`. (In Rust and C, a cap of 0 still runs one pass.)
 * The final mask applies the *last* bounds to every finite value, so a value rejected early
   can come back. NaN and ±inf are masked before clipping.
-* The one difference: astropy sums in the order its partial sort leaves the buffer; rankwise
-  sums in sorted order. Sums of float32 data in float64 are exact over the dynamic range of
-  real images, so the means agree; in principle a value within an ulp of a bound could be
-  decided differently. The suite has not found one.
+* The one difference is how the sums are formed. astropy sums in the order its partial sort
+  leaves the buffer. rankwise sums the mean in sorted order, and takes the standard deviation
+  from partial sums of `x - median` and its square, anchored at the stack's median (two-pass
+  sums once a pixel's kept range has dropped that median or has two values left). Sums of
+  float32 and uint16 data in float64 are exact over the dynamic range of real images, so
+  their masks agree. With float64 data a value exactly on a bound can be decided
+  differently: on tie-heavy small-integer data a randomized sweep found 1,290 such pixels of
+  15.3 M (the earlier two-pass build: 2,986); on continuous data, none. The suite has not
+  found one.
 
 ## Known differences
 

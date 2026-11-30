@@ -400,10 +400,13 @@ unsafe fn sigma<C: FVector + SortVec>(
             // The mean as one division of the range's sum, like astropy's (and exact where the
             // sum is, as on integer data); `r + sum(y) / cnt` would round three times.
             let mean = if center == Center::Mean { sum_range(cb, n, lo, hi).div(cnt) } else { zero };
-            // A lane that has rejected a value `r` came from has `r` outside its range, and the
-            // subtraction above cancels (down to s = 0, which rejects everything): it takes the
-            // two-pass standard deviation instead.
-            let off = active.andnot(lo.lt(alo.add(sp::<C>(1.0))).and(ahi.lt(hi)));
+            // Two-pass standard deviation instead for two kinds of lane. One that has rejected a
+            // value `r` came from has `r` outside its range, and the subtraction above cancels
+            // (down to s = 0, which rejects everything). One with two values left has its
+            // bounds exactly on them at sigma = 1, so astropy's decision depends on how σ
+            // rounds, and only the two-pass form rounds like astropy's.
+            let anchored_ok = lo.lt(alo.add(sp::<C>(1.0))).and(ahi.lt(hi)).and(cnt.gt(sp::<C>(2.0)));
+            let off = active.andnot(anchored_ok);
             if off.any() {
                 let mean = if center == Center::Mean { mean } else { sum_range(cb, n, lo, hi).div(cnt) };
                 s = C::select(off, std_range(cb, n, lo, hi, mean, cnt, ddof), s);

@@ -147,7 +147,8 @@ pub trait Vector: Copy + 'static {
     unsafe fn mask_none() -> Self::M;
 
     /// Lane `i` of the vector at rank `idx[i]` of the buffer of vectors at `buf`, for every
-    /// lane at once. `idx` holds small non-negative integers as floats, within the buffer.
+    /// lane at once. `idx` holds small non-negative ranks as floats, within the buffer; a
+    /// fractional rank truncates toward zero.
     #[inline(always)]
     unsafe fn gather_rank(buf: *const Self, idx: Self) -> Self {
         Self::gather_rank_in(buf as *const Self::E, idx, Self::L)
