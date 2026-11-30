@@ -1,0 +1,40 @@
+ccdproc	import	"import ccdproc"
+ccdproc	combine	"ccdproc.combine"
+ccdproc	Combiner	"Combiner(" ccdproc
+ccdproc	median_combine	"median_combine" ccdproc
+ccdproc	sigma_clip=True	"sigma_clip=True" ccdproc
+librosa	import	"import librosa"
+librosa	effects.hpss	"librosa.effects.hpss"
+librosa	decompose.hpss	"librosa.decompose.hpss"
+librosa	effects.harmonic	"librosa.effects.harmonic"
+librosa	effects.percussive	"librosa.effects.percussive"
+odc	import odc.algo	"odc.algo"
+odc	xr_quantile	"xr_quantile"
+riotiler	import	"rio_tiler"
+riotiler	MedianMethod	"MedianMethod" rio_tiler
+riotiler	pixel_selection=median	"pixel_selection=median"
+xclim	import	"import xclim"
+xclim	ensemble_percentiles	"ensemble_percentiles"
+xclim	percentile_doy	"percentile_doy"
+jwst	Detector1Pipeline	"Detector1Pipeline"
+jwst	calwebb_detector1	"calwebb_detector1"
+imagemagick	evaluate-sequence median	"evaluate-sequence median"
+imagemagick	Imagick EVALUATE_MEDIAN	"EVALUATE_MEDIAN"
+imagemagick	Magick.NET Median	"EvaluateOperator.Median"
+libvips	bandrank	"bandrank"
+ffmpeg	tmedian	"tmedian"
+ffmpeg	xmedian	"xmedian="
+gdal	VRT median	"<PixelFunctionType>median"
+siril	stack rej	"stack" "rej" extension:ssf
+polars	arr.median	".arr.median()"
+polars	list.median	".list.median()"
+polars	concat_list median	"concat_list" "list.median"
+imageproc	median_filter	"median_filter" imageproc
+ndarray-stats	quantile_axis	"quantile_axis" ndarray_stats
+image-js	medianFilter	"medianFilter" image-js
+plot	window median	"windowY" "median"
+arquero	rolling median	"aq.rolling" "op.median"
+scipy	median_filter	"ndimage.median_filter"
+scipy	medfilt	"signal.medfilt"
+numpy	median axis=0	"np.median" "axis=0"
+numpy	nanmedian axis=0	"np.nanmedian" "axis=0"

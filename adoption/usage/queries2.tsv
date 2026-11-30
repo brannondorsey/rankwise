@@ -1,0 +1,19 @@
+ffmpeg	tmedian=	"tmedian=radius"
+ffmpeg	-vf tmedian	"-vf tmedian"
+ffmpeg	tmedian filter any	"tmedian" ffmpeg
+libvips	.bandrank( python	".bandrank(" language:python
+libvips	bandrank( js/ruby	".bandrank(" NOT language:c
+gdal	PixelFunctionType median	"PixelFunctionType" "median"
+imageproc	median_filter rust	"median_filter" language:rust
+imageproc	filter::median_filter	"filter::median_filter"
+plot	Plot.windowY median	"Plot.windowY" "median"
+plot	Plot.window median	"Plot.window" "reduce" "median"
+image-js	.medianFilter(	".medianFilter("
+odc	xr_quantile_bands	"xr_quantile_bands"
+odc	odc.stats percentile plugin	"odc.stats" "percentile"
+xclim	calc_perc	"calc_perc" xclim
+xclim	bootstrap=True	"bootstrap=True" xclim
+romancal	jump	"romancal" "jump"
+astropy	sigma_clip axis=0	"sigma_clip" "axis=0"
+astropy	sigma_clipped_stats axis=0	"sigma_clipped_stats" "axis=0"
+librosa	hpss( any	"hpss(" language:python

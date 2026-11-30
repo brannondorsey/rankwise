@@ -1,0 +1,29 @@
+# PyPI downloads last month
+ccdproc          17382
+astropy          4567157
+librosa          11438732
+odc-algo         8500
+odc-stats        err
+rio-tiler        531923
+titiler-core     248805
+titiler-pgstac   12614
+titiler-mosaic   56062
+xclim            65295
+xscen            795
+stcal            18865
+jwst             err
+polars           70794586
+pyvips           1074310
+scikit-image     33483260
+# npm downloads last month
+image-js             304889
+@observablehq/plot   5868427
+arquero              402725
+danfojs              48135
+sharp                695096094
+jimp                 18140044
+# crates.io downloads (total / last 90 days)
+imageproc        15801083 3227892
+ndarray-stats    9118191 2312804
+polars           18376788 4179921
+polars-ops       17796976 3803774

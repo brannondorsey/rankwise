@@ -40,6 +40,11 @@ dependency, so publishing comes first.
 
 ### What to pursue
 
+See [USAGE.md](USAGE.md) for how often each operation is called on GitHub and inside each
+library. By reach × gain the order is librosa, odc-algo, small scipy/scikit-image median
+filters, then ccdproc.
+
+
 1. **Publish rankwise** (wheels + conda-forge, crates.io, npm). Every row above depends on it.
 2. **ccdproc**: a 14× faster median master frame and the same optional-accelerator pattern it
    already uses for Bottleneck. Open the PR as "use rankwise if installed".

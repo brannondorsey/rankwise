@@ -1,0 +1,40 @@
+ccdproc	import	746	"import ccdproc"
+ccdproc	combine	247	"ccdproc.combine"
+ccdproc	Combiner	181	"Combiner(" ccdproc
+ccdproc	median_combine	108	"median_combine" ccdproc
+ccdproc	sigma_clip=True	160	"sigma_clip=True" ccdproc
+librosa	import	245248	"import librosa"
+librosa	effects.hpss	5872	"librosa.effects.hpss"
+librosa	decompose.hpss	3136	"librosa.decompose.hpss"
+librosa	effects.harmonic	4944	"librosa.effects.harmonic"
+librosa	effects.percussive	2628	"librosa.effects.percussive"
+odc	import odc.algo	329	"odc.algo"
+odc	xr_quantile	25	"xr_quantile"
+riotiler	import	2048	"rio_tiler"
+riotiler	MedianMethod	11	"MedianMethod" rio_tiler
+riotiler	pixel_selection=median	10	"pixel_selection=median"
+xclim	import	780	"import xclim"
+xclim	ensemble_percentiles	217	"ensemble_percentiles"
+xclim	percentile_doy	117	"percentile_doy"
+jwst	Detector1Pipeline	547	"Detector1Pipeline"
+jwst	calwebb_detector1	502	"calwebb_detector1"
+imagemagick	evaluate-sequence median	344	"evaluate-sequence median"
+imagemagick	Imagick EVALUATE_MEDIAN	241	"EVALUATE_MEDIAN"
+imagemagick	Magick.NET Median	5	"EvaluateOperator.Median"
+libvips	bandrank	3808	"bandrank"
+ffmpeg	tmedian	340992	"tmedian"
+ffmpeg	xmedian	339	"xmedian="
+gdal	VRT median	0	"<PixelFunctionType>median"
+siril	stack rej	237	"stack" "rej" extension:ssf
+polars	arr.median	145	".arr.median()"
+polars	list.median	1210	".list.median()"
+polars	concat_list median	139	"concat_list" "list.median"
+imageproc	median_filter	1193	"median_filter" imageproc
+ndarray-stats	quantile_axis	63	"quantile_axis" ndarray_stats
+image-js	medianFilter	17	"medianFilter" image-js
+plot	window median	6992	"windowY" "median"
+arquero	rolling median	4	"aq.rolling" "op.median"
+scipy	median_filter	22080	"ndimage.median_filter"
+scipy	medfilt	20704	"signal.medfilt"
+numpy	median axis=0	648192	"np.median" "axis=0"
+numpy	nanmedian axis=0	111232	"np.nanmedian" "axis=0"

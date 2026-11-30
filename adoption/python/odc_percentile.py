@@ -65,3 +65,25 @@ op.np_percentile = _np_percentile
 a, b = res["odc-algo"][1], res["rankwise"][1]
 same = all(np.array_equal(a[v].values, b[v].values) and a[v].dtype == b[v].dtype for v in a.data_vars)
 print(f"  {res['odc-algo'][0] / res['rankwise'][0]:.1f}x end to end; identical (values and dtype): {same}")
+
+
+def rw_quantile_bands(src, quantiles, nodata):
+    """xr_quantile_bands with every quantile from one rankwise pass per band (odc-algo re-sorts
+    the stack once per quantile)."""
+    data_vars = {}
+    for band, xx in src.data_vars.items():
+        x = np.asarray(xx.data)
+        valid = (x != nodata).sum(axis=0) >= 3
+        qs = rw.quantile(x, list(quantiles), axis=0, method="nearest", nodata=int(nodata), threads=THREADS)
+        for q, y in zip(quantiles, qs):
+            y = np.where(np.isnan(y), nodata, y).astype(x.dtype) if y.dtype.kind == "f" else y
+            data_vars[f"{band}_pc_{int(100 * q)}"] = xr.DataArray(np.where(valid, y, nodata).astype(x.dtype),
+                                                                   dims=xx.dims[1:], attrs=xx.attrs)
+    return xr.Dataset(data_vars=data_vars, coords={d: src.coords[d] for d in xx.dims[1:] if d in src.coords}, attrs=src.attrs)
+
+
+if not args.chunks:
+    best1 = min((lambda t0: (rw_quantile_bands(ds, [0.1, 0.5, 0.9], 0), time.perf_counter() - t0)[1])(time.perf_counter()) for _ in range(2))
+    c = rw_quantile_bands(ds, [0.1, 0.5, 0.9], 0)
+    same = all(np.array_equal(a[v].values, c[v].values) and a[v].dtype == c[v].dtype for v in a.data_vars)
+    print(f"  one rankwise pass for all quantiles: {best1:.2f} s ({res['odc-algo'][0] / best1:.1f}x); identical: {same}")

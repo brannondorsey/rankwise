@@ -1,0 +1,7 @@
+"filters.median(" skimage 1030
+"from skimage.filters import median" 1406
+"threshold_local" "median" 3571
+"signal.medfilt2d" 15232
+"cosmicray_median" 33
+"ccdproc.combine" "median" 213
+"ccdproc.combine" "average" 161
