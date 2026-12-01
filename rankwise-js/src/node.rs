@@ -24,7 +24,7 @@ fn segmented(segs: &[(*mut u8, usize)]) -> impl Fn(u64, isize, isize) -> R<*mut 
             return Err(Fail::Request(format!("bytes {start}..{end} are outside buffer {} ({len} bytes)", i - 1)));
         }
         // empty regions are never dereferenced; keep the pointer in bounds anyway
-        Ok(unsafe { base.add(off.min(len)) })
+        Ok(base.wrapping_add(off.min(len)))
     }
 }
 

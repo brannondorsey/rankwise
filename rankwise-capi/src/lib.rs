@@ -239,20 +239,23 @@ pub extern "C" fn rw_set_threads(threads: u32) {
     THREADS.store(threads.max(1) as usize, Ordering::Relaxed);
 }
 
-/// Human-readable description of a status code (static string).
+/// Human-readable description of a status code (static string; "unknown status" for values
+/// that are not an `rw_status`).
 #[no_mangle]
-pub extern "C" fn rw_status_string(s: rw_status) -> *const c_char {
-    (match s {
-        rw_status::RW_OK => c"ok",
-        rw_status::RW_ERR_DEPTH => c"stack depth out of range (1..=512 frames)",
-        rw_status::RW_ERR_SHAPE => c"sizes disagree",
-        rw_status::RW_ERR_PARAM => c"parameter out of range",
-        rw_status::RW_ERR_DTYPE => c"unsupported dtype",
-        rw_status::RW_ERR_ISA => c"requested ISA not available on this CPU",
-        rw_status::RW_ERR_NULL => c"a required pointer is NULL",
-        rw_status::RW_ERR_INTERNAL => c"internal error",
-    })
-    .as_ptr()
+pub extern "C" fn rw_status_string(s: i32) -> *const c_char {
+    // An `i32`, not `rw_status`: C can pass any int, and an out-of-range value in a Rust enum
+    // parameter is undefined behavior.
+    const ALL: [(rw_status, &CStr); 8] = [
+        (rw_status::RW_OK, c"ok"),
+        (rw_status::RW_ERR_DEPTH, c"stack depth out of range (1..=512 frames)"),
+        (rw_status::RW_ERR_SHAPE, c"sizes disagree"),
+        (rw_status::RW_ERR_PARAM, c"parameter out of range"),
+        (rw_status::RW_ERR_DTYPE, c"unsupported dtype"),
+        (rw_status::RW_ERR_ISA, c"requested ISA not available on this CPU"),
+        (rw_status::RW_ERR_NULL, c"a required pointer is NULL"),
+        (rw_status::RW_ERR_INTERNAL, c"internal error"),
+    ];
+    ALL.iter().find(|(v, _)| *v as i32 == s).map_or(c"unknown status", |&(_, m)| m).as_ptr()
 }
 
 // ------------------------------------------------------------------ clip constructors
@@ -614,32 +617,12 @@ pub unsafe extern "C" fn rw_clip_mean_f32(
     out: *mut f32,
     rejected: *mut u16,
 ) -> rw_status {
-    if rejected.is_null() {
-        return rw_clip_combine_f32(
-            frames,
-            n,
-            npix,
-            clip,
-            core::ptr::null(),
-            out,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-        );
-    }
-    let mut hi = vec![0u16; npix];
-    let s = rw_clip_combine_f32(
-        frames,
-        n,
-        npix,
-        clip,
-        core::ptr::null(),
-        out,
-        rejected,
-        hi.as_mut_ptr(),
-        core::ptr::null(),
-    );
-    if s == rw_status::RW_OK {
+    // Low rejections go straight to `rejected`, high ones to a buffer added in afterwards.
+    let mut hi = if rejected.is_null() { vec![] } else { vec![0u16; npix] };
+    let high = if rejected.is_null() { core::ptr::null_mut() } else { hi.as_mut_ptr() };
+    let null = core::ptr::null();
+    let s = rw_clip_combine_f32(frames, n, npix, clip, null, out, rejected, high, null as _);
+    if s == rw_status::RW_OK && !rejected.is_null() {
         let r = std::slice::from_raw_parts_mut(rejected, npix);
         for (a, b) in r.iter_mut().zip(hi.iter()) {
             *a += *b;
@@ -744,6 +727,18 @@ mod tests {
         };
         assert_eq!(s, rw_status::RW_OK);
         assert_eq!(out[0], 2.0);
+    }
+
+    /// Any int is a valid argument (C enums are ints); unknown codes get one fixed message.
+    #[test]
+    fn status_string_takes_any_int() {
+        let unknown = rw_status_string(42);
+        assert!(!unknown.is_null());
+        assert_eq!(rw_status_string(-1), unknown);
+        assert_eq!(rw_status_string(8), unknown);
+        for s in 0..8 {
+            assert_ne!(rw_status_string(s), unknown);
+        }
     }
 
     /// Median sigma clipping averages the replaced stack; weights are refused, not misapplied.

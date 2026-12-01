@@ -605,3 +605,55 @@ fn misaligned_frames_agree() {
         }
     }
 }
+
+/// Frames, rows and outputs at addresses not aligned for their dtype: inputs are staged (never
+/// borrowed in place) and outputs written unaligned, with the same results as aligned data.
+#[test]
+fn byte_misaligned_buffers_agree() {
+    let (n, w, h) = (9, 37, 4);
+    let npix = w * h;
+    let st = stack(n, npix, 0.03, false, 11);
+    // (bytes past a 4-byte boundary, row padding): misaligned frames; aligned frames whose
+    // rows (odd row stride) are misaligned.
+    for (shift, pad) in [(1, 4), (0, 3)] {
+        let row = w * 4 + pad;
+        let fbytes = h * row;
+        let mut slab = vec![0u8; n * fbytes + 8];
+        let s0 = slab.as_ptr().align_offset(4) + shift;
+        for (k, f) in st.iter().enumerate() {
+            for (p, x) in f.iter().enumerate() {
+                let at = s0 + k * fbytes + (p / w) * row + (p % w) * 4;
+                slab[at..at + 4].copy_from_slice(&x.to_ne_bytes());
+            }
+        }
+        let frames: Vec<*const u8> = (0..n).map(|k| slab.as_ptr().wrapping_add(s0 + k * fbytes)).collect();
+        let strides = [row as isize, 4];
+        let stack = RawStack { dtype: DType::F32, frames: &frames, shape: &[h, w], strides: &strides };
+        for &isa in &isas() {
+            let opts = Options { isa: Some(isa), nan: NanPolicy::Omit, ..Default::default() };
+            for op in [Op::Median, Op::Max, Op::Clip(Clip::sigma(2.5, 2.5))] {
+                assert!(describe(&stack, &op, &opts).unwrap().contains("path=staged"));
+                let nout = op.n_outputs();
+                let want = run_f32(&st, &op, &opts, nout, DType::F64);
+                // f64 outputs 3 bytes past the start of their buffers, odd row stride.
+                let orow = w * 8 + 5;
+                let ostr = [orow as isize, 8];
+                let mut obufs = vec![vec![0u8; 3 + h * orow]; nout];
+                let outs: Vec<RawOut> = obufs
+                    .iter_mut()
+                    .map(|b| RawOut { ptr: b.as_mut_ptr().wrapping_add(3), dtype: DType::F64, strides: &ostr })
+                    .collect();
+                // SAFETY: every frame is h rows of `row` bytes inside `slab`, every output h rows
+                // of `orow` bytes inside its own buffer, and no output overlaps anything.
+                unsafe { reduce_raw(&stack, &op, &outs, None, &opts) }.unwrap();
+                for (j, b) in obufs.iter().enumerate() {
+                    for p in 0..npix {
+                        let at = 3 + (p / w) * orow + (p % w) * 8;
+                        let got = f64::from_ne_bytes(b[at..at + 8].try_into().unwrap());
+                        assert!(same(want[j][p], got), "{op:?} {isa} shift={shift} pad={pad} out {j} p={p}");
+                    }
+                }
+            }
+        }
+    }
+}

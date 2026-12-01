@@ -23,7 +23,7 @@ fn emit(out: &mut String, name: &str, n: usize, net: &[(u16, u16)]) {
     writeln!(out, "#[cfg_attr(not(target_family = \"wasm\"), inline(always))]").unwrap();
     writeln!(out, "#[cfg_attr(target_family = \"wasm\", inline(never))]").unwrap();
     writeln!(out, "#[allow(unused_mut, clippy::all)]").unwrap();
-    writeln!(out, "pub(crate) unsafe fn {name}<V: crate::simd::Vector>(b: *mut V) {{").unwrap();
+    writeln!(out, "pub(crate) fn {name}<V: crate::simd::Vector>(b: &mut [V; {n}]) {{").unwrap();
     let mut used = vec![false; n];
     for &(a, c) in net {
         used[a as usize] = true;
@@ -31,7 +31,7 @@ fn emit(out: &mut String, name: &str, n: usize, net: &[(u16, u16)]) {
     }
     for i in 0..n {
         if used[i] {
-            writeln!(out, "    let mut x{i} = *b.add({i});").unwrap();
+            writeln!(out, "    let mut x{i} = b[{i}];").unwrap();
         }
     }
     for &(a, c) in net {
@@ -39,7 +39,7 @@ fn emit(out: &mut String, name: &str, n: usize, net: &[(u16, u16)]) {
     }
     for i in 0..n {
         if used[i] {
-            writeln!(out, "    *b.add({i}) = x{i};").unwrap();
+            writeln!(out, "    b[{i}] = x{i};").unwrap();
         }
     }
     writeln!(out, "}}\n").unwrap();
@@ -57,13 +57,13 @@ fn main() {
         let med = netgen::prune(&full, n, &netgen::median_ranks(n));
         emit(&mut out, &format!("median_{n}"), n, &med);
     }
-    // Dispatchers. `kind` 0 = full sort, 1 = median-pruned.
+    // Dispatchers: the network for `b.len()` wires. `kind` 0 = full sort, 1 = median-pruned.
     writeln!(out, "#[inline(always)]").unwrap();
-    writeln!(out, "pub(crate) unsafe fn unrolled<V: crate::simd::Vector>(b: *mut V, n: usize, kind: u8) {{").unwrap();
-    writeln!(out, "    match (kind, n) {{").unwrap();
+    writeln!(out, "pub(crate) fn unrolled<V: crate::simd::Vector>(b: &mut [V], kind: u8) {{").unwrap();
+    writeln!(out, "    match (kind, b.len()) {{").unwrap();
     for n in 2..=MAX_UNROLL {
-        writeln!(out, "        (0, {n}) => sort_{n}(b),").unwrap();
-        writeln!(out, "        (_, {n}) => median_{n}(b),").unwrap();
+        writeln!(out, "        (0, {n}) => sort_{n}(b.try_into().unwrap()),").unwrap();
+        writeln!(out, "        (_, {n}) => median_{n}(b.try_into().unwrap()),").unwrap();
     }
     writeln!(out, "        _ => {{}}").unwrap();
     writeln!(out, "    }}\n}}").unwrap();

@@ -12,6 +12,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 include!(concat!(env!("OUT_DIR"), "/unrolled.rs"));
 
+/// A comparator list whose wire indices are all below `wires` (checked once, here), so the
+/// interpreter can run it without a bounds check per comparator.
+#[derive(Debug)]
+pub struct Comparators {
+    wires: usize,
+    list: Vec<Comparator>,
+}
+
+impl Comparators {
+    pub fn new(wires: usize, list: Vec<Comparator>) -> Self {
+        assert!(list.iter().all(|&(a, b)| (a as usize) < wires && (b as usize) < wires), "comparator out of range");
+        Comparators { wires, list }
+    }
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum NetPlan {
     /// n <= 1: nothing to do.
@@ -19,9 +37,9 @@ pub enum NetPlan {
     /// Straight-line network; `kind` 0 = full sort, 1 = median-pruned.
     Unrolled { n: usize, kind: u8 },
     /// Unrolled sorts of aligned `chunk`-wide blocks, then interpreted merge levels.
-    Hybrid { n: usize, chunk: usize, suffix: Arc<Vec<Comparator>> },
+    Hybrid { n: usize, chunk: usize, suffix: Arc<Comparators> },
     /// Interpreted comparator list.
-    Interp(Arc<Vec<Comparator>>),
+    Interp(Arc<Comparators>),
 }
 
 impl NetPlan {
@@ -118,7 +136,7 @@ pub fn plan(n: usize, needed: Option<&[usize]>, unroll: usize) -> NetPlan {
             // A tiny rank set (say, the minimum) can be far cheaper interpreted.
             let full = netgen::batcher(n).len();
             if pr.0.len() * 3 < full {
-                return NetPlan::Interp(Arc::new(pr.0.clone()));
+                return NetPlan::Interp(Arc::new(Comparators::new(n, pr.0.clone())));
             }
         }
         return NetPlan::Unrolled { n, kind };
@@ -130,9 +148,9 @@ pub fn plan(n: usize, needed: Option<&[usize]>, unroll: usize) -> NetPlan {
     if chunk >= 8 {
         let suffix: Vec<Comparator> =
             pr.0.iter().zip(pr.1.iter()).filter(|(_, &l)| l as usize >= chunk).map(|(&c, _)| c).collect();
-        return NetPlan::Hybrid { n, chunk, suffix: Arc::new(suffix) };
+        return NetPlan::Hybrid { n, chunk, suffix: Arc::new(Comparators::new(n, suffix)) };
     }
-    NetPlan::Interp(Arc::new(pr.0.clone()))
+    NetPlan::Interp(Arc::new(Comparators::new(n, pr.0.clone())))
 }
 
 /// Interpreted bitonic merger for `n` wires (valley-shaped input).
@@ -140,24 +158,31 @@ pub fn bitonic_plan(n: usize) -> NetPlan {
     if n <= 1 {
         NetPlan::Trivial
     } else {
-        NetPlan::Interp(Arc::new(netgen::bitonic_merge(n)))
+        NetPlan::Interp(Arc::new(Comparators::new(n, netgen::bitonic_merge(n))))
     }
 }
 
+/// Run `net` on `b[..net.wires]` (panics if `b` is shorter).
 #[inline(always)]
-unsafe fn interp<V: Vector>(b: *mut V, net: &[Comparator]) {
-    for &(i, j) in net {
-        let x = *b.add(i as usize);
-        let y = *b.add(j as usize);
-        *b.add(i as usize) = x.min(y);
-        *b.add(j as usize) = x.max(y);
+fn interp<V: Vector>(b: &mut [V], net: &Comparators) {
+    let b = &mut b[..net.wires];
+    for &(i, j) in &net.list {
+        let (i, j) = (i as usize, j as usize);
+        // SAFETY: `Comparators::new` checked i, j < wires, and `b` has exactly `wires` elements.
+        // (Checked indexing here cost the interpreted merge levels of deep stacks two
+        // compare-and-branches per comparator.)
+        unsafe {
+            let (x, y) = (*b.get_unchecked(i), *b.get_unchecked(j));
+            *b.get_unchecked_mut(i) = x.min(y);
+            *b.get_unchecked_mut(j) = x.max(y);
+        }
     }
 }
 
 /// Run an interpreted (or trivial) plan, such as the bitonic merger, without instantiating
 /// the unrolled networks for `V`.
 #[inline(always)]
-pub unsafe fn apply_interp<V: Vector>(b: *mut V, plan: &NetPlan) {
+pub fn apply_interp<V: Vector>(b: &mut [V], plan: &NetPlan) {
     match plan {
         NetPlan::Trivial => {}
         NetPlan::Interp(net) => interp(b, net),
@@ -165,22 +190,23 @@ pub unsafe fn apply_interp<V: Vector>(b: *mut V, plan: &NetPlan) {
     }
 }
 
-/// Run `plan` on the `n` vectors at `b`.
+/// Run `plan` on the vectors of `b` (at least the plan's `n`; panics otherwise).
 #[inline(always)]
-pub unsafe fn apply<V: Vector>(b: *mut V, plan: &NetPlan) {
+pub fn apply<V: Vector>(b: &mut [V], plan: &NetPlan) {
     match plan {
         NetPlan::Trivial => {}
         NetPlan::Unrolled { n, kind } => {
             if V::UNROLL > 0 {
-                unrolled::<V>(b, *n, *kind)
+                unrolled::<V>(&mut b[..*n], *kind)
             }
         }
         NetPlan::Hybrid { n, chunk, suffix } => {
+            let b = &mut b[..*n];
             if V::UNROLL > 0 {
                 let mut s = 0;
                 while s < *n {
                     let w = (*n - s).min(*chunk);
-                    unrolled::<V>(b.add(s), w, 0);
+                    unrolled::<V>(&mut b[s..s + w], 0);
                     s += w;
                 }
             }

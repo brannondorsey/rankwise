@@ -229,10 +229,33 @@ def _in_np_dtype(s: _Stack):
     return np.dtype(s.dtype)
 
 
+def _shares(o, arrays) -> bool:
+    return any(x is not None and np.may_share_memory(o, x) for x in arrays)
+
+
+def _unalias(outs, keep):
+    """The kernels need outputs that overlap neither the input nor each other (threads read
+    frames while others write outputs). Returns the arrays to write, with a temporary in place
+    of each aliased one, and the (output, temporary) pairs to copy back afterwards."""
+    srcs = keep if isinstance(keep, list) else [keep]
+    work, back = [], []
+    for i, o in enumerate(outs):
+        if o is not None and (_shares(o, srcs) or _shares(o, outs[:i])):
+            t = np.empty(o.shape, o.dtype)
+            work.append(t)
+            back.append((o, t))
+        else:
+            work.append(o)
+    return work, back
+
+
 def _run(op, s: _Stack, outs, opts, mask=None):
     rest = len(s.shape)
+    outs, back = _unalias(outs, s.keep)
     entries = [_out_entry(o, rest) for o in outs]
     _rw.reduce(op, s.dtype, s.frames, list(s.shape), list(s.strides), entries, mask, opts)
+    for o, t in back:
+        np.copyto(o, t)
 
 
 def _simple(op, a, axis, out, keepdims, dtype_fn, *, omit=False, nodata=None, threads=1, isa=None,
@@ -695,9 +718,17 @@ def clip_combine(a, method="sigma", sigma=3.0, sigma_lower=None, sigma_upper=Non
             mspec = ([base + k * st for k in range(s.n)], _OUT_OK[mask.dtype],
                      list(mask.strides[:s.axis] + mask.strides[s.axis + 1:]))
     rest = len(s.shape)
-    entries = [_out_entry(work, rest), _out_entry(lo_arr, rest), _out_entry(hi_arr, rest)]
+    if mask is not None:
+        marrs = list(mask) if _is_frame_list(a) else [mask]
+        srcs = s.keep if isinstance(s.keep, list) else [s.keep]
+        if any(_shares(m, srcs + [work, lo_arr, hi_arr]) for m in marrs):
+            raise ValueError("mask must not share memory with the input or the outputs")
+    (w0, w1, w2), back = _unalias([work, lo_arr, hi_arr], s.keep)
+    entries = [_out_entry(w0, rest), _out_entry(w1, rest), _out_entry(w2, rest)]
     _rw.reduce(op, s.dtype, s.frames, list(s.shape), list(s.strides), entries, mspec,
                _opts(threads=threads, isa=isa, scale=scale, offset=offset, weights=weights))
+    for o, t in back:
+        np.copyto(o, t)
     if rejected is not None:
         np.add(lo_arr, hi_arr, out=rejected, casting="unsafe")
     res = _finish(work, final, copy, False, s.axis, out_given=out is not None)

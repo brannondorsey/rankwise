@@ -74,6 +74,26 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
   registers), AVX2, NEON, WebAssembly simd128 and a portable array fallback. Kernels are generic over it and
   `#[inline(always)]`; `arch.rs` instantiates them inside one `#[target_feature]` function
   per ISA and dtype, so every intrinsic inlines into code compiled for that ISA. No nightly.
+* **Memory safety.** The kernels are safe Rust; `unsafe` is confined to a few audited
+  boundaries, each with a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks` and
+  `unsafe_op_in_unsafe_fn` are denied in the core crate):
+  * *Instructions.* Every vector and mask carries a zero-sized token of its ISA, obtainable
+    only by runtime detection (`Avx2::detect`), from code already compiled with the feature
+    (`Avx2::enabled`), or where the feature is part of the build (NEON, simd128). A vector in
+    hand proves its instructions can run, so all `Vector` methods are safe. Intrinsics are
+    called through `value_intrinsics!` wrappers (plain values in and out, checked by a sealed
+    `Pod` bound, so no pointers; token required; each list marked `unsafe` and vouched for
+    ISA membership), and `arch.rs` enters the `#[target_feature]` entry points with the token
+    as proof. The rank gathers (`gather_rank`) clamp their indices into the buffer first.
+  * *Memory.* Vectors are read and written through slices: `simd::lanes` views `[V]` as its
+    lanes (checked size and alignment), and loads/stores are bounds-checked copies that
+    compile to plain vector moves. Buffers, the staging tile, the skew ring and scratch are
+    typed `Vec`s; comparator networks index slices (the generated networks take `&mut [V; N]`).
+  * *Caller memory.* `reduce_raw` is the one place its contract enters (`rows::Trusted`);
+    `rows.rs` turns it into row views whose reads and writes check the pixel range first. The
+    direct path borrows frames as slices, so misaligned frames are staged instead. `Trusted`
+    is neither `Copy`, `Send` nor `Sync`: threads take units and their views from
+    `rows::Units`, which checks that the units are disjoint and hands out each one once.
 * The ISA is chosen per call: an explicit request, else `rankwise.set_isa()` /
   `rw_set_isa()`, else the `RANKWISE_ISA` environment variable (`scalar`, `avx2`, `avx512`,
   `neon`, `auto`), else the fastest the CPU supports (`is_x86_feature_detected!`). The test

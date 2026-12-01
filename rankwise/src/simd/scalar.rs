@@ -2,10 +2,10 @@
 //! the blocking logic is the same everywhere; the compiler vectorizes the loops for whatever
 //! baseline the target has (SSE2 on x86-64).
 
-use super::{Element, FVector, Mask, Vector};
+use super::{vector_type, Element, FVector, Mask, Vector};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BitMask<const L: usize>(pub u64);
+pub(crate) struct BitMask<const L: usize>(u64);
 
 impl<const L: usize> Mask for BitMask<L> {
     #[inline(always)]
@@ -36,69 +36,72 @@ impl<const L: usize> Mask for BitMask<L> {
 
 macro_rules! scalar_vec {
     ($name:ident, $t:ty, $l:expr, float = $float:tt) => {
-        #[derive(Clone, Copy, Debug)]
-        #[repr(C)]
-        pub struct $name(pub [$t; $l]);
+        // Portable code runs on every CPU: the token is `()`.
+        vector_type!(#[derive(Debug)] $name([$t; $l], ()): [$t; $l]);
 
         impl Vector for $name {
-            type E = $t;
             type M = BitMask<$l>;
-            const L: usize = $l;
+            type Token = ();
             const UNROLL: usize = 0;
             #[inline(always)]
-            unsafe fn splat(x: $t) -> Self {
-                $name([x; $l])
+            fn token(self) {}
+            #[inline(always)]
+            fn splat(_: (), x: $t) -> Self {
+                $name([x; $l], ())
+            }
+            // Array copies rather than the generic lane views: the same checks, simpler code.
+            #[inline(always)]
+            fn load(_: (), s: &[$t]) -> Self {
+                let mut a = [<$t as Element>::ZERO; $l];
+                a.copy_from_slice(&s[..$l]);
+                $name(a, ())
             }
             #[inline(always)]
-            unsafe fn load(p: *const $t) -> Self {
-                $name(core::ptr::read_unaligned(p as *const [$t; $l]))
+            fn store(self, s: &mut [$t]) {
+                s[..$l].copy_from_slice(&self.0)
             }
             #[inline(always)]
-            unsafe fn store(self, p: *mut $t) {
-                core::ptr::write_unaligned(p as *mut [$t; $l], self.0)
-            }
-            #[inline(always)]
-            unsafe fn min(self, o: Self) -> Self {
+            fn min(self, o: Self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = if self.0[i] < o.0[i] { self.0[i] } else { o.0[i] };
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn max(self, o: Self) -> Self {
+            fn max(self, o: Self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = if self.0[i] > o.0[i] { self.0[i] } else { o.0[i] };
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn add(self, o: Self) -> Self {
+            fn add(self, o: Self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = scalar_vec!(@add $float, self.0[i], o.0[i]);
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn sub(self, o: Self) -> Self {
+            fn sub(self, o: Self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = scalar_vec!(@sub $float, self.0[i], o.0[i]);
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn mul(self, o: Self) -> Self {
+            fn mul(self, o: Self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = scalar_vec!(@mul $float, self.0[i], o.0[i]);
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn eq(self, o: Self) -> BitMask<$l> {
+            fn eq(self, o: Self) -> BitMask<$l> {
                 let mut m = 0u64;
                 for i in 0..$l {
                     m |= ((self.0[i] == o.0[i]) as u64) << i;
@@ -106,7 +109,7 @@ macro_rules! scalar_vec {
                 BitMask(m)
             }
             #[inline(always)]
-            unsafe fn lt(self, o: Self) -> BitMask<$l> {
+            fn lt(self, o: Self) -> BitMask<$l> {
                 let mut m = 0u64;
                 for i in 0..$l {
                     m |= ((self.0[i] < o.0[i]) as u64) << i;
@@ -114,7 +117,7 @@ macro_rules! scalar_vec {
                 BitMask(m)
             }
             #[inline(always)]
-            unsafe fn gt(self, o: Self) -> BitMask<$l> {
+            fn gt(self, o: Self) -> BitMask<$l> {
                 let mut m = 0u64;
                 for i in 0..$l {
                     m |= ((self.0[i] > o.0[i]) as u64) << i;
@@ -122,17 +125,17 @@ macro_rules! scalar_vec {
                 BitMask(m)
             }
             #[inline(always)]
-            unsafe fn select(m: BitMask<$l>, a: Self, b: Self) -> Self {
+            fn select(m: BitMask<$l>, a: Self, b: Self) -> Self {
                 let mut r = b.0;
                 for i in 0..$l {
                     if (m.0 >> i) & 1 == 1 {
                         r[i] = a.0[i];
                     }
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn nan_mask(self) -> BitMask<$l> {
+            fn nan_mask(self) -> BitMask<$l> {
                 let mut m = 0u64;
                 for i in 0..$l {
                     m |= (Element::is_nan(self.0[i]) as u64) << i;
@@ -140,11 +143,11 @@ macro_rules! scalar_vec {
                 BitMask(m)
             }
             #[inline(always)]
-            unsafe fn nonfinite_mask(self) -> BitMask<$l> {
+            fn nonfinite_mask(self) -> BitMask<$l> {
                 scalar_vec!(@nonfinite $float, self, $l)
             }
             #[inline(always)]
-            unsafe fn mask_none() -> BitMask<$l> {
+            fn mask_none(_: ()) -> BitMask<$l> {
                 BitMask(0)
             }
         }
@@ -167,28 +170,28 @@ macro_rules! scalar_vec {
     (@fvec true, $name:ident, $t:ty, $l:expr) => {
         impl FVector for $name {
             #[inline(always)]
-            unsafe fn div(self, o: Self) -> Self {
+            fn div(self, o: Self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = self.0[i] / o.0[i];
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn sqrt(self) -> Self {
+            fn sqrt(self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = self.0[i].sqrt();
                 }
-                $name(r)
+                $name(r, ())
             }
             #[inline(always)]
-            unsafe fn abs(self) -> Self {
+            fn abs(self) -> Self {
                 let mut r = self.0;
                 for i in 0..$l {
                     r[i] = self.0[i].abs();
                 }
-                $name(r)
+                $name(r, ())
             }
         }
     };

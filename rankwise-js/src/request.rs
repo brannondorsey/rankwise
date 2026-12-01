@@ -439,8 +439,28 @@ pub(crate) fn execute(v: &[f64], describe_only: bool, resolve: Resolve) -> R<Str
         None => vec![],
     };
     let rm = p.mask.as_ref().map(|m| RawMask { frames: &mptrs, dtype: m.1, strides: &m.2 });
+    // Outputs and rejection-map frames must overlap no input and no other output: threads
+    // read frames while others write. Bounding byte ranges, so a layout interleaved with
+    // another one is refused even when their elements are disjoint.
+    let span = |q: *const u8, ext: Option<(isize, isize)>| {
+        ext.map(|(lo, hi)| ((q as usize).wrapping_add(lo as usize), (q as usize).wrapping_add(hi as usize)))
+    };
+    let reads: Vec<(usize, usize)> = frames.iter().filter_map(|&q| span(q, fext)).collect();
+    let mut writes = Vec::new();
+    for o in outs.iter().filter(|o| !o.ptr.is_null()) {
+        writes.extend(span(o.ptr, extent(&p.shape, o.strides, o.dtype.size())?));
+    }
+    if let Some((_, dt, st)) = &p.mask {
+        let ext = extent(&p.shape, st, dt.size())?;
+        writes.extend(mptrs.iter().filter_map(|&q| span(q, ext)));
+    }
+    let overlap = |a: &(usize, usize), b: &(usize, usize)| a.0 < b.1 && b.0 < a.1;
+    if writes.iter().enumerate().any(|(i, w)| reads.iter().chain(&writes[..i]).any(|r| overlap(r, w))) {
+        return Err(Fail::Request("an output shares memory with the input or another output".into()));
+    }
     // SAFETY: every region was resolved by the front end for exactly the bytes this layout
-    // touches (bounds-checked natively; linear memory in WebAssembly).
+    // touches (bounds-checked natively; linear memory in WebAssembly), and no output overlaps
+    // an input or another output (checked above).
     unsafe { reduce_raw(&stack, &p.op, &outs, rm.as_ref(), &p.opts)? };
     Ok(String::new())
 }

@@ -1,0 +1,362 @@
+//! Caller memory. This module is the only place the engine reads inputs or writes outputs
+//! through raw pointers: [`Trusted`] carries `reduce_raw`'s safety contract for one job, and
+//! the row views made from it check every index against the row length before touching memory.
+
+use crate::engine::{Job, Unit, MAXL};
+use crate::simd::{lanes, Element, Vector};
+use crate::spec::DType;
+use core::any::TypeId;
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+/// A job whose caller memory may be accessed: every frame, output and rejection-map address in
+/// it is valid as [`crate::reduce_raw`] requires, for `'a`.
+///
+/// Neither `Copy`, `Send` nor `Sync`: views of its memory come only from [`Trusted::units`],
+/// which hands each of a set of disjoint units to one thread, so no two threads write the same
+/// element.
+pub(crate) struct Trusted<'a>(&'a Job, PhantomData<*const ()>);
+
+impl<'a> Trusted<'a> {
+    /// # Safety
+    /// For `'a`: every frame address in `job` must be valid for reads of every element its
+    /// collapsed layout (`job.space`) reaches, initialized, and not written by anyone; every
+    /// non-null output and every rejection-map frame must be valid for writes of every element
+    /// its layout reaches, overlapping no input, other output or itself (no two positions of
+    /// its layout share an element), and not otherwise accessed (no other `Trusted` of it is in
+    /// use).
+    pub unsafe fn new(job: &'a Job) -> Self {
+        Trusted(job, PhantomData)
+    }
+
+    /// The work queue of units `us`, from which any number of threads take units and their
+    /// views. Panics unless the units are disjoint (no pixel of a row in two of them).
+    pub fn units(self, us: Vec<Unit>) -> Units<'a> {
+        let mut v: Vec<(usize, usize, usize)> = us.iter().map(|u| (u.row, u.p0, u.p1)).collect();
+        v.sort_unstable();
+        assert!(v.windows(2).all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1), "overlapping units");
+        Units { job: self.0, us, next: AtomicUsize::new(0) }
+    }
+}
+
+/// Units of a [`Trusted`] job, each handed out once, on whichever thread asks. Units are
+/// disjoint and each one's views write only its own pixels (outputs overlap nothing:
+/// [`Trusted::new`]), so threads sharing the queue never write the same element.
+pub(crate) struct Units<'a> {
+    job: &'a Job,
+    us: Vec<Unit>,
+    next: AtomicUsize,
+}
+
+impl<'a> Units<'a> {
+    pub fn job(&self) -> &'a Job {
+        self.job
+    }
+
+    pub fn len(&self) -> usize {
+        self.us.len()
+    }
+
+    /// The next unit not yet handed out, with its views.
+    pub fn take(&self) -> Option<(Unit, RowIo<'a>)> {
+        let u = *self.us.get(self.next.fetch_add(1, Ordering::Relaxed))?;
+        Some((u, unit_io(self.job, u)))
+    }
+}
+
+/// Views of unit `u`: its row of every frame (all of it, for reading) and pixels `u.p0..u.p1`
+/// of that row of every output and rejection-map frame (for writing).
+fn unit_io(job: &Job, u: Unit) -> RowIo<'_> {
+    let len = job.space.npix;
+    assert!(u.row < job.space.rows() && u.p0 <= u.p1 && u.p1 <= len, "unit out of range");
+    let mut out_off = vec![0isize; job.outs.len()];
+    let (in_off, mask_off) = job.space.row_offsets(u.row, &mut out_off);
+    let (lo, hi) = (u.p0, u.p1);
+    let at = |base: usize, off: isize| (base as isize).wrapping_add(off) as usize;
+    RowIo {
+        frames: InRows {
+            ptrs: job.frames.iter().map(|&f| at(f, in_off) as *const u8).collect(),
+            ps: job.space.in_ps,
+            len,
+            dtype: job.in_dtype,
+            _job: PhantomData,
+        },
+        outs: job
+            .outs
+            .iter()
+            .enumerate()
+            .map(|(j, &(ptr, dtype))| OutRow {
+                ptr: if ptr == 0 { core::ptr::null_mut() } else { at(ptr, out_off[j]) as *mut u8 },
+                dtype,
+                ps: job.space.out_ps[j],
+                lo,
+                hi,
+                _job: PhantomData,
+            })
+            .collect(),
+        mask: match &job.mask {
+            Some((m, _)) => m
+                .iter()
+                .map(|&a| OutRow {
+                    ptr: at(a, mask_off) as *mut u8,
+                    dtype: DType::U8,
+                    ps: job.space.mask_ps,
+                    lo,
+                    hi,
+                    _job: PhantomData,
+                })
+                .collect(),
+            None => vec![],
+        },
+    }
+}
+
+impl core::ops::Deref for Trusted<'_> {
+    type Target = Job;
+    fn deref(&self) -> &Job {
+        self.0
+    }
+}
+
+/// One unit's views of every frame, output and rejection-map frame of a [`Trusted`] job
+/// (from [`Units::take`]).
+pub(crate) struct RowIo<'a> {
+    pub frames: InRows<'a>,
+    pub outs: Vec<OutRow<'a>>,
+    /// One per frame (rejection map), `u8` elements.
+    pub mask: Vec<OutRow<'a>>,
+}
+
+/// The same row of every input frame: `len` elements of `dtype`, `ps` bytes apart.
+pub(crate) struct InRows<'a> {
+    ptrs: Vec<*const u8>,
+    ps: isize,
+    len: usize,
+    dtype: DType,
+    _job: PhantomData<&'a Job>,
+}
+
+impl<'a> InRows<'a> {
+    /// Pixels `[p0, p0 + cnt)` of every frame read in place, if the frames hold contiguous,
+    /// aligned `E`s.
+    pub fn direct<E: Element>(&self, p0: usize, cnt: usize) -> Option<Frames<'a, E>> {
+        let esz = size_of::<E>();
+        let fits = p0 <= self.len && cnt <= self.len - p0;
+        if !fits
+            || E::DTYPE != self.dtype
+            || self.ps != esz as isize
+            || self.ptrs.iter().any(|&p| !(p as *const E).is_aligned())
+        {
+            return None;
+        }
+        // Rows [p0, p0 + cnt) are inside rows [0, len), which `Trusted` makes valid,
+        // initialized, unwritten `E`s (contiguous and aligned, checked above).
+        Some(Frames {
+            ptrs: self.ptrs.iter().map(|&p| p.wrapping_offset(p0 as isize * self.ps) as *const E).collect(),
+            len: cnt,
+            _mem: PhantomData,
+        })
+    }
+
+    /// Copy pixels `[t0, t0 + cnt)` of every frame into rows of `ts` elements of `tile`,
+    /// converted to `D`.
+    // Inlined so the copy compiles with the caller's target features (wasm: see engine.rs).
+    #[cfg_attr(not(target_family = "wasm"), inline(always))]
+    #[cfg_attr(target_family = "wasm", inline(never))]
+    pub fn stage<D: Element>(&self, t0: usize, cnt: usize, tile: &mut [D], ts: usize) {
+        let n = self.ptrs.len();
+        assert!(t0 <= self.len && cnt <= self.len - t0, "pixels out of range");
+        assert!(cnt <= ts && n.checked_mul(ts).is_some_and(|x| x <= tile.len()), "tile too small");
+        let (src, ps) = (&self.ptrs, self.ps);
+        macro_rules! go {
+            ($t:ty) => {{
+                let fstep = if n > 1 { (src[1] as isize).wrapping_sub(src[0] as isize) } else { 0 };
+                let uniform = n > 1
+                    && (0..n)
+                        .all(|k| src[k] as isize == (src[0] as isize).wrapping_add((k as isize).wrapping_mul(fstep)));
+                if uniform && fstep.unsigned_abs() < ps.unsigned_abs() {
+                    // Frames interleaved (reduced axis innermost): walk pixels, frames inside.
+                    for p in 0..cnt {
+                        let base = src[0].wrapping_offset((t0 + p) as isize * ps);
+                        for (k, row) in tile.chunks_exact_mut(ts).take(n).enumerate() {
+                            // SAFETY: frame k starts `k * fstep` bytes after frame 0 (`uniform`),
+                            // so this is pixel t0 + p < len of frame k, valid for reads
+                            // (`Trusted`); unaligned reads need no alignment.
+                            let v = unsafe {
+                                (base.wrapping_offset((k as isize).wrapping_mul(fstep)) as *const $t).read_unaligned()
+                            };
+                            row[p] = D::from_f64(v.to_f64());
+                        }
+                    }
+                } else {
+                    for (k, row) in tile.chunks_exact_mut(ts).take(n).enumerate() {
+                        let base = src[k].wrapping_offset(t0 as isize * ps);
+                        let dst = &mut row[..cnt];
+                        if ps == size_of::<$t>() as isize && <$t as Element>::DTYPE == D::DTYPE {
+                            // SAFETY: pixels t0..t0 + cnt of frame k are contiguous and valid for
+                            // reads (`Trusted`); `dst` is exactly `cnt` elements of the same type,
+                            // and a byte copy needs no alignment.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(base, dst.as_mut_ptr() as *mut u8, cnt * size_of::<D>())
+                            };
+                        } else {
+                            for (p, d) in dst.iter_mut().enumerate() {
+                                let src = base.wrapping_offset(p as isize * ps) as *const $t;
+                                // SAFETY: pixel t0 + p < len of frame k, valid for reads (`Trusted`).
+                                let v = unsafe { src.read_unaligned() };
+                                *d = D::from_f64(v.to_f64());
+                            }
+                        }
+                    }
+                }
+            }};
+        }
+        match self.dtype {
+            DType::F32 => go!(f32),
+            DType::F64 => go!(f64),
+            DType::U16 => go!(u16),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// `n` rows of `len` elements each, all valid for reads for `'a`: frames read in place
+/// ([`InRows::direct`]) or the rows of a staging tile ([`Frames::tile`]).
+pub(crate) struct Frames<'a, E> {
+    ptrs: Vec<*const E>,
+    len: usize,
+    _mem: PhantomData<&'a [E]>,
+}
+
+impl<'a, E: Element> Frames<'a, E> {
+    /// Rows `k * ts .. k * ts + len` of `tile`, for `k < n`.
+    pub fn tile(tile: &'a [E], n: usize, ts: usize, len: usize) -> Self {
+        assert!(len <= ts && n.checked_mul(ts).is_some_and(|x| x <= tile.len()), "tile too small");
+        Frames { ptrs: (0..n).map(|k| tile.as_ptr().wrapping_add(k * ts)).collect(), len, _mem: PhantomData }
+    }
+
+    /// Elements `off .. off + width` of rows `ks`, in order. Panics if out of range: one check
+    /// per block of frames, not one per frame.
+    #[inline(always)]
+    pub fn block(&self, ks: core::ops::Range<usize>, off: usize, width: usize) -> impl Iterator<Item = &'a [E]> + '_ {
+        assert!(off <= self.len && width <= self.len - off, "block out of range");
+        self.ptrs[ks].iter().map(move |&p| {
+            // SAFETY: both constructors make every pointer the start of `len` valid, initialized
+            // `E`s that nobody writes for `'a`, and off + width <= len.
+            unsafe { core::slice::from_raw_parts(p.wrapping_add(off), width) }
+        })
+    }
+
+    /// Address of row 0 (for alignment decisions).
+    pub fn addr0(&self) -> usize {
+        self.ptrs.first().map_or(0, |&p| p as usize)
+    }
+}
+
+/// One unit's pixels `lo..hi` of a row of an output (or of one rejection-map frame): elements
+/// of `dtype`, `ps` bytes apart from `ptr` (pixel 0 of the row). A null pointer means "not
+/// requested": writes are skipped.
+#[derive(Clone, Copy)]
+pub(crate) struct OutRow<'a> {
+    ptr: *mut u8,
+    pub dtype: DType,
+    ps: isize,
+    lo: usize,
+    hi: usize,
+    _job: PhantomData<&'a Job>,
+}
+
+impl OutRow<'_> {
+    /// Write `vals[..lanes]` (exactly representable in the destination, or rounded once) to
+    /// pixels `p .. p + lanes`. Panics if they are outside the unit.
+    #[inline(always)]
+    pub fn put(&self, p: usize, vals: &[f64; MAXL], lanes: usize) {
+        if self.ptr.is_null() {
+            return;
+        }
+        assert!(lanes <= MAXL && self.lo <= p && p <= self.hi && lanes <= self.hi - p, "pixels outside the unit");
+        let (base, ps) = (self.ptr.wrapping_offset(p as isize * self.ps), self.ps);
+        macro_rules! w {
+            ($t:ty, $conv:expr) => {{
+                macro_rules! strided {
+                    ($step:expr) => {
+                        for (i, &x) in vals[..lanes].iter().enumerate() {
+                            // SAFETY: pixel p + i is in this unit (checked above), of a row `Trusted`
+                            // makes valid for writes of this dtype, which only this unit's thread
+                            // writes (`Units`); unaligned writes need no alignment.
+                            unsafe { (base.wrapping_offset(i as isize * $step) as *mut $t).write_unaligned($conv(x)) };
+                        }
+                    };
+                }
+                // A constant stride for contiguous rows, so the loop vectorizes.
+                const SZ: isize = size_of::<$t>() as isize;
+                if ps == SZ {
+                    strided!(SZ)
+                } else {
+                    strided!(ps)
+                }
+            }};
+        }
+        match self.dtype {
+            DType::F32 => w!(f32, |x: f64| x as f32),
+            DType::F64 => w!(f64, |x: f64| x),
+            DType::U16 => w!(u16, |x: f64| x as u16),
+            DType::I32 => w!(i32, |x: f64| x as i32),
+            DType::I64 => w!(i64, |x: f64| x as i64),
+            // uint8 holds values (a caller's `out`, reject counts); only bool is a truth value
+            DType::U8 => w!(u8, |x: f64| x as u8),
+            DType::Bool => w!(u8, |x: f64| (x != 0.0) as u8),
+        }
+    }
+
+    /// Write a full vector to pixels `p .. p + L` as is when the row is contiguous and has the
+    /// vector's own float dtype (the value is then exact). Returns false, writing nothing,
+    /// when the caller must go through [`OutRow::put`] instead. Panics if the pixels are
+    /// outside the unit.
+    #[inline(always)]
+    pub fn put_vec<V: Vector>(&self, p: usize, v: V, lanes_used: usize) -> bool {
+        let same = (TypeId::of::<V::E>() == TypeId::of::<f32>() && self.dtype == DType::F32)
+            || (TypeId::of::<V::E>() == TypeId::of::<f64>() && self.dtype == DType::F64);
+        let sz = size_of::<V::E>();
+        if !same || lanes_used != V::L || self.ps != sz as isize {
+            return false;
+        }
+        if self.ptr.is_null() {
+            return true;
+        }
+        assert!(self.lo <= p && p <= self.hi && V::L <= self.hi - p, "pixels outside the unit");
+        let src = [v];
+        let src = lanes(&src);
+        // SAFETY: pixels p .. p + L are in this unit (checked above) and contiguous (the pixel
+        // stride is the element size), in a row `Trusted` makes valid for writes of this
+        // dtype, which is `V::E`; only this unit's thread writes them (`Units`). A byte copy
+        // needs no alignment.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr() as *const u8,
+                self.ptr.wrapping_offset(p as isize * self.ps),
+                V::L * sz,
+            )
+        };
+        true
+    }
+
+    /// Write bytes to pixels `p .. p + v.len()` of a `u8` row (the rejection map). Panics if
+    /// they are outside the unit.
+    #[inline(always)]
+    pub fn put_u8(&self, p: usize, v: &[u8]) {
+        if self.ptr.is_null() {
+            return;
+        }
+        assert!(
+            self.dtype == DType::U8 && self.lo <= p && p <= self.hi && v.len() <= self.hi - p,
+            "pixels outside the unit"
+        );
+        let base = self.ptr.wrapping_offset(p as isize * self.ps);
+        for (i, &x) in v.iter().enumerate() {
+            // SAFETY: pixel p + i is in this unit (checked above), of a byte row `Trusted` makes
+            // valid for writes, which only this unit's thread writes (`Units`).
+            unsafe { *base.wrapping_offset(i as isize * self.ps) = x };
+        }
+    }
+}

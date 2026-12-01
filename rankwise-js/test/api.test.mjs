@@ -140,6 +140,15 @@ const shared = (name, f) => {
   for (const [b, load] of backends) test(`[${b}] ${name}`, async () => f(await load()));
 };
 
+shared("an output that shares memory with the input is refused", (rw) => {
+  const stack = rw.alloc("float32", 9);
+  stack.array.set([1, 5, 9, 2, 6, 7, 3, 4, 8]);
+  const out = stack.array.subarray(3, 6); // frame 1
+  assert.throws(() => rw.median(stack.array, { shape: [3, 3], out }), /shares memory with the input/);
+  assert.deepEqual(Float32Array.from(stack.array), Float32Array.of(1, 5, 9, 2, 6, 7, 3, 4, 8)); // nothing written
+  stack.free();
+});
+
 shared("errors carry a kind and leave the instance usable", async (rw) => {
   const x = frames(5, 10, (k, i) => k + i);
   assert.throws(() => rw.quantile(x, 1.5), RangeError);

@@ -35,6 +35,18 @@ jobs:
         env:
           RANKWISE_ISA: scalar
 
+  debug:
+    name: Debug assertions (oracle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Oracle with debug assertions and the standard library's UB checks
+        run: cargo test -p rankwise --test oracle
+        env:
+          # unoptimized, the deep unrolled networks need more than the default thread stack
+          RUST_MIN_STACK: "268435456"
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest

@@ -64,6 +64,24 @@ def test_out_and_keepdims(isa):
     identical(big[:, ::2], np.median(x, axis=0))
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_out_aliasing_the_input(isa, threads):
+    # NumPy computes as if into a temporary; rankwise copies through one when `out` (or a
+    # count array) shares memory with the input, so threads never read what others write.
+    x = data((5, 64, 300))
+    a = x.copy()
+    rw.median(a, axis=0, out=a[1], threads=threads)
+    identical(a[1], np.median(x, axis=0))
+    b = x.copy()
+    rw.nanmedian(b, axis=0, out=b[0], threads=threads)
+    identical(b[0], np.nanmedian(x, axis=0))
+    c = x.copy()
+    low = c[2].view(np.int32)  # the low counts land in frame 2
+    rw.clip_combine(c, axis=0, low=low, threads=threads)
+    _, want_low, _ = rw.clip_combine(x, axis=0, return_counts=True)
+    assert np.array_equal(low, want_low)
+
+
 def test_uint8_and_big_endian(isa):
     rng = np.random.default_rng(1)
     u8 = rng.integers(0, 255, (9, 50)).astype(np.uint8)
