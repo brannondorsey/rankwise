@@ -9,6 +9,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Every build here uses the `ci` profile (Cargo.toml): release codegen without fat LTO. Steps in a
+# job pass the same features so cargo builds the rankwise library once per job, not once per step.
+# Release and benchmark builds (release.yml, wheels.yml, npm.yml) keep the full `release` profile.
+
 jobs:
   rust:
     name: Rust · ${{ matrix.os }}
@@ -21,13 +25,13 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Which ISAs this runner has
-        run: cargo run --release -q -p rankwise --example describe
+        run: cargo run --profile ci -q -p rankwise --features ndarray --example describe
       - name: Tests (0-1 principle networks, oracle on every available ISA)
-        run: cargo test --release -p rankwise --features ndarray
+        run: cargo test --profile ci -p rankwise --features ndarray
       - name: C ABI tests
-        run: cargo test --release -p rankwise-capi
+        run: cargo test --profile ci -p rankwise-capi --features rankwise/ndarray
       - name: Forced scalar fallback
-        run: cargo test --release -p rankwise --test oracle
+        run: cargo test --profile ci -p rankwise --features ndarray --test oracle
         env:
           RANKWISE_ISA: scalar
 
@@ -72,12 +76,12 @@ jobs:
           RUSTFLAGS="-C target-feature=+simd128" cargo clippy -p rankwise -p rankwise-js --target wasm32-unknown-unknown --target-dir target/simd -- -D warnings
           cargo clippy -p rankwise-js --features node -- -D warnings
       - name: Oracle tests on wasm32 + simd128 (simd128 against the portable kernels, under Node's WASI)
-        run: cargo test --release -p rankwise --target wasm32-wasip1
+        run: cargo test --profile ci -p rankwise --target wasm32-wasip1
         env:
           RUSTFLAGS: -C target-feature=+simd128
           CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/rankwise-js/scripts/wasi-run.mjs
       - name: Build both WebAssembly modules and the addon
-        run: node rankwise-js/scripts/build.mjs --all
+        run: node rankwise-js/scripts/build.mjs --all --dev
       - name: NumPy / SciPy / astropy references
         run: |
           pip install -r conformance/requirements.txt
@@ -152,7 +156,7 @@ jobs:
         shell: bash
         run: |
           pip install "maturin>=1.5,<2"
-          maturin build --release -m rankwise-py/Cargo.toml -o dist
+          maturin build --profile ci -m rankwise-py/Cargo.toml -o dist
           pip install --no-index --find-links dist rankwise
       - name: Conformance suite (every ISA the runner supports)
         run: python -m pytest conformance -q

@@ -4,7 +4,8 @@
 //   node scripts/build.mjs --native        the Node-API addon for this machine into npm/<platform>/
 //   node scripts/build.mjs --all           both
 //
-// Options: --dev (no fat LTO: about 3x quicker to build, a few percent slower), --only
+// Options: --dev (Cargo's `ci` profile, without fat LTO: about 3x quicker to build, a few percent
+// slower; CI tests these builds, releases never ship them), --only
 // simd128|portable, --target <rust triple> (cross-compile the addon; its platform is looked up
 // in js/platforms.js).
 //
@@ -24,17 +25,14 @@ const args = process.argv.slice(2);
 const flag = (f) => args.includes(f);
 const value = (f) => (flag(f) ? args[args.indexOf(f) + 1] : null);
 const dev = flag("--dev");
+const profile = dev ? "ci" : "release";
 const wantNative = flag("--native") || flag("--all");
 const wantWasm = !flag("--native") || flag("--all");
 
 function cargo(cmd, { rustflags = "", targetDir }) {
   const env = { ...process.env, RUSTFLAGS: [process.env.RUSTFLAGS, rustflags].filter(Boolean).join(" ") };
-  if (dev) {
-    env.CARGO_PROFILE_RELEASE_LTO = "false";
-    env.CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
-  }
   return new Promise((resolve, reject) => {
-    const p = spawn("cargo", [...cmd, "--target-dir", targetDir], { cwd: root, env, stdio: "inherit" });
+    const p = spawn("cargo", [...cmd, "--profile", profile, "--target-dir", targetDir], { cwd: root, env, stdio: "inherit" });
     p.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`cargo exited with ${code}`))));
   });
 }
@@ -48,9 +46,9 @@ async function wasm() {
   await Promise.all(
     builds.map(async (b) => {
       const targetDir = join(root, "target", `wasm-${b.name}`);
-      await cargo(["build", "--release", "-p", "rankwise-js", "--target", "wasm32-unknown-unknown"], { ...b, targetDir });
+      await cargo(["build", "-p", "rankwise-js", "--target", "wasm32-unknown-unknown"], { ...b, targetDir });
       const dst = join(pkg, "dist", `rankwise-${b.name}.wasm`);
-      await copyFile(join(targetDir, "wasm32-unknown-unknown", "release", "rankwise_js.wasm"), dst);
+      await copyFile(join(targetDir, "wasm32-unknown-unknown", profile, "rankwise_js.wasm"), dst);
       console.log(`${dst}  ${((await stat(dst)).size / 1024).toFixed(0)} KiB`);
     }),
   );
@@ -81,7 +79,7 @@ async function native() {
   const key = triple ? Object.keys(PLATFORMS).find((k) => PLATFORMS[k].rust === triple) : platformKey();
   if (!PLATFORMS[key]) throw new Error(`no native platform entry for ${triple ?? key} in js/platforms.js`);
   const targetDir = join(root, "target", "node");
-  const cmd = ["build", "--release", "-p", "rankwise-js", "--features", "node"];
+  const cmd = ["build", "-p", "rankwise-js", "--features", "node"];
   if (triple) cmd.push("--target", triple);
   await cargo(cmd, { targetDir });
   const os = PLATFORMS[key].os;
@@ -89,7 +87,7 @@ async function native() {
   const out = join(pkg, "npm", key);
   await mkdir(out, { recursive: true });
   const dst = join(out, addonFile(key));
-  await copyFile(join(targetDir, ...(triple ? [triple] : []), "release", lib), dst);
+  await copyFile(join(targetDir, ...(triple ? [triple] : []), profile, lib), dst);
   const { version } = JSON.parse(await import("node:fs/promises").then((fs) => fs.readFile(join(pkg, "package.json"), "utf8")));
   await writeFile(join(out, "package.json"), JSON.stringify(platformManifest(key, version), null, 2) + "\n");
   console.log(`${dst}  ${((await stat(dst)).size / 1024).toFixed(0)} KiB`);
