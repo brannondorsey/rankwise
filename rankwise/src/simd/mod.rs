@@ -319,19 +319,13 @@ pub(crate) trait Vector: Lanes {
         s[..Self::L].copy_from_slice(lanes(&[self]));
     }
 
-    /// Lane `i` of the vector at rank `idx[i]` of `buf`, for every lane at once. Ranks are
-    /// truncated toward zero and clamped into `[0, buf.len())`; NaN reads rank 0.
+    /// `e[r[i] * stride + i]` for every lane `i` of `rows`, where `r[i]` is `idx[i]` truncated
+    /// toward zero and clamped into `[0, rows.last()]`; NaN reads row 0. Panics if the rows
+    /// hold fewer than `L` lanes.
     #[inline(always)]
-    fn gather_rank(buf: &[Self], idx: Self) -> Self {
-        Self::gather_rank_in(lanes(buf), idx, Self::L)
-    }
-
-    /// `e[r[i] * stride + i]` for every lane `i`, where `r[i]` is `idx[i]` truncated toward
-    /// zero and clamped into the rows that hold all `L` lanes ([`last_row`]); NaN reads row 0.
-    /// Panics if `e` holds no such row.
-    #[inline(always)]
-    fn gather_rank_in(e: &[Self::E], idx: Self, stride: usize) -> Self {
-        let last = last_row(e.len(), Self::L, stride);
+    fn gather_rows(rows: Rows<'_, Self::E>, idx: Self) -> Self {
+        assert!(rows.lanes() >= Self::L, "rows narrower than the vector");
+        let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
         let mut a = [Self::E::ZERO; MAXL];
         idx.store(&mut a);
         let mut r = [Self::E::ZERO; MAXL];
@@ -354,13 +348,56 @@ pub(crate) trait Vector: Lanes {
     }
 }
 
-/// The last row whose `l` lanes lie in a buffer of `len` elements with rows `stride` apart.
-/// Panics if the buffer holds no row, or if it is too large for 32-bit gather indices and
-/// ranks exact in f32.
-#[inline(always)]
-pub(crate) fn last_row(len: usize, l: usize, stride: usize) -> usize {
-    assert!(l <= len && len <= 1 << 24, "gather buffer size");
-    (len - l) / stride
+/// Rows of a buffer to gather from: lane `i < lanes()` of row `r <= last()` is
+/// `elems()[r * stride() + i]`. Checked once when made (the fields are private and only
+/// shrink), so gathers in a loop only clamp: `last * stride + lanes <= elems.len() <= 2^24`.
+#[derive(Clone, Copy)]
+pub(crate) struct Rows<'a, E> {
+    e: &'a [E],
+    stride: usize,
+    l: usize,
+    last: usize,
+}
+
+impl<'a, E> Rows<'a, E> {
+    /// Rows of `l` lanes, `stride` elements apart. Panics if `e` holds no such row, or is too
+    /// large for 32-bit gather indices and ranks exact in f32.
+    #[inline(always)]
+    pub fn new(e: &'a [E], l: usize, stride: usize) -> Self {
+        assert!(l <= e.len() && e.len() <= 1 << 24, "gather buffer size");
+        Rows { e, stride, l, last: (e.len() - l) / stride }
+    }
+
+    /// The vectors of `buf` as rows.
+    #[inline(always)]
+    pub fn of<V: Lanes<E = E>>(buf: &'a [V]) -> Self {
+        Rows::new(lanes(buf), V::L, V::L)
+    }
+
+    /// The first `at` lanes of every row, and the rest. Panics if `at > lanes()`.
+    #[inline(always)]
+    pub fn split_lanes(self, at: usize) -> (Self, Self) {
+        assert!(at <= self.l, "split past the lanes");
+        // the second part starts `at` elements later and is `at` lanes narrower: same bound
+        (Rows { l: at, ..self }, Rows { e: &self.e[at..], l: self.l - at, ..self })
+    }
+
+    #[inline(always)]
+    pub fn elems(&self) -> &'a [E] {
+        self.e
+    }
+    #[inline(always)]
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+    #[inline(always)]
+    pub fn lanes(&self) -> usize {
+        self.l
+    }
+    #[inline(always)]
+    pub fn last(&self) -> usize {
+        self.last
+    }
 }
 
 /// Most lanes any vector type has (u16 on AVX-512).
@@ -560,7 +597,7 @@ mod tests {
         for (i, x) in idx.iter_mut().enumerate().take(V::L) {
             *x = V::E::from_f64(pick[i % pick.len()]);
         }
-        let got = V::gather_rank_in(&buf, V::load(t, &idx), V::L);
+        let got = V::gather_rows(Rows::new(&buf, V::L, V::L), V::load(t, &idx));
         let mut out = [V::E::ZERO; MAXL];
         got.store(&mut out);
         for i in 0..V::L {
@@ -570,7 +607,8 @@ mod tests {
         // A pair gathers each half from its own lanes of every (two-vector) row.
         let prows = 3;
         let buf: Vec<V::E> = (0..prows * 2 * V::L).map(V::E::from_usize).collect();
-        let p = pair::Pair::<V>::gather_rank_in(&buf, pair::Pair(V::load(t, &idx), V::load(t, &idx)), 2 * V::L);
+        let rows = Rows::new(&buf, 2 * V::L, 2 * V::L);
+        let p = pair::Pair::<V>::gather_rows(rows, pair::Pair(V::load(t, &idx), V::load(t, &idx)));
         let mut out = [V::E::ZERO; 2 * MAXL];
         p.store(&mut out);
         for i in 0..2 * V::L {

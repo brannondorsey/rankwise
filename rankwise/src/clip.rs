@@ -7,7 +7,7 @@
 
 use crate::arch::SortVec;
 use crate::engine::{at, lanes_f64, lanes_usize, load_group, miss_mask, Blk, Job, MAXL};
-use crate::simd::{lanes, Element, FVector, Mask, Vector};
+use crate::simd::{lanes, Element, FVector, Mask, Rows, Vector};
 use crate::spec::{Center, Combine, Convention, Rejection, Spread, WinsorInit};
 
 /// `sum_k f(k)` with four accumulators keyed by `k % 4`, combined `(a0 + a1) + (a2 + a3)`.
@@ -86,14 +86,14 @@ fn sp<C: Vector>(t: C::Token, x: f64) -> C {
 
 /// Lane `i` of sorted rank `idx[i]` (clamped into the stack), for every lane at once.
 #[inline(always)]
-fn rank<C: FVector>(cb: &[C], idx: C) -> C {
-    C::gather_rank(cb, idx)
+fn rank<C: FVector>(cb: Rows<'_, C::E>, idx: C) -> C {
+    C::gather_rows(cb, idx)
 }
 
 /// Median of sorted ranks `[lo, hi)` per lane, astropy's way: `0.5 * (upper + lower)`
 /// (0 for empty ranges). Gathers the two middle values of every lane at once.
 #[inline(always)]
-fn median_range<C: FVector>(cb: &[C], lo: C, hi: C) -> C {
+fn median_range<C: FVector>(cb: Rows<'_, C::E>, lo: C, hi: C) -> C {
     let t = lo.token();
     let s = lo.add(hi);
     let half = sp::<C>(t, 0.5);
@@ -112,7 +112,7 @@ fn median_range<C: FVector>(cb: &[C], lo: C, hi: C) -> C {
 /// inline with the caller's target features.
 macro_rules! end_scan {
     ($C:ty, $cb:expr, $lo:expr, $hi:expr, |$v:ident| $low:expr, |$w:ident| $high:expr) => {{
-        let (cb, lo, hi): (&[$C], $C, $C) = ($cb, $lo, $hi);
+        let (cb, lo, hi): (Rows<'_, <$C as crate::simd::Lanes>::E>, $C, $C) = ($cb, $lo, $hi);
         let one = sp::<$C>(lo.token(), 1.0);
         let mut x = lo;
         loop {
@@ -140,7 +140,7 @@ macro_rules! end_scan {
 /// `[0, m)`, found by walking from the last iteration's `[lo, hi)` (usually zero steps).
 /// Lanes without bounds (NaN) keep nothing.
 #[inline(always)]
-fn final_range<C: FVector>(cb: &[C], m: C, lo: C, hi: C, lb: C, ub: C) -> (C, C) {
+fn final_range<C: FVector>(cb: Rows<'_, C::E>, m: C, lo: C, hi: C, lb: C, ub: C) -> (C, C) {
     let t = m.token();
     let zero = sp::<C>(t, 0.0);
     let one = sp::<C>(t, 1.0);
@@ -346,7 +346,7 @@ fn mad_range<C: FVector + SortVec>(cb: &[C], d: &mut [C], lo: C, hi: C, med: C, 
     }
     C::apply_net(t, d, bitonic);
     let cnt = hi.sub(lo);
-    median_range(d, sp::<C>(t, 0.0), cnt)
+    median_range(Rows::of(&*d), sp::<C>(t, 0.0), cnt)
 }
 
 /// astropy `sigma_clip` (fast path) on sorted lanes. Returns the final kept rank range.
@@ -386,18 +386,19 @@ fn sigma<C: FVector + SortVec>(
     let sums = spread == Spread::Std && !siril;
     let n = cb.len();
     let (p1, p2) = p[..2 * (n + 1)].split_at_mut(n + 1);
-    let r = if sums { median_range(cb, zero, m) } else { zero };
+    let r = if sums { median_range(Rows::of(cb), zero, m) } else { zero };
     // The ranks `r` comes from: the anchored sums are only accurate while the range keeps both.
     let half = sp::<C>(t, 0.5);
     let (alo, ahi) = (m.sub(sp::<C>(t, 1.0)).max(zero).mul(half).trunc_rank(), m.mul(half).trunc_rank());
     if sums {
         anchored(cb, m, r, uniform, p1, p2);
     }
-    let (p1, p2): (&[C], &[C]) = (p1, p2);
+    // gather sources, checked once
+    let (cr, p1, p2) = (Rows::of(cb), Rows::of(&*p1), Rows::of(&*p2));
     let mut it = 0u32;
     while active.any() {
         let cnt = hi.sub(lo);
-        let med = if need_med { median_range(cb, lo, hi) } else { zero };
+        let med = if need_med { median_range(cr, lo, hi) } else { zero };
         let (cen, s) = if sums {
             let t1 = rank(p1, hi).sub(rank(p1, lo));
             let t2 = rank(p2, hi).sub(rank(p2, lo));
@@ -437,9 +438,9 @@ fn sigma<C: FVector + SortVec>(
         let (nl, nh) = if siril {
             // Siril: reject c - x > low*s, x - c > high*s
             let (kl, kh) = (vlow.mul(s), vhigh.mul(s));
-            end_scan!(C, cb, lo, hi, |v| cen.sub(v).gt(kl), |w| w.sub(cen).gt(kh))
+            end_scan!(C, cr, lo, hi, |v| cen.sub(v).gt(kl), |w| w.sub(cen).gt(kh))
         } else {
-            end_scan!(C, cb, lo, hi, |v| v.lt(nlb), |w| w.gt(nub))
+            end_scan!(C, cr, lo, hi, |v| v.lt(nlb), |w| w.gt(nub))
         };
         lb = C::select(active, nlb, lb);
         ub = C::select(active, nub, ub);
@@ -460,7 +461,7 @@ fn sigma<C: FVector + SortVec>(
         return (lo, hi);
     }
     // astropy re-applies the last bounds to every finite value.
-    final_range(cb, m, lo, hi, lb, ub)
+    final_range(cr, m, lo, hi, lb, ub)
 }
 
 /// Rousseeuw–Croux Sn (without the consistency constant) of a sorted slice.
@@ -514,6 +515,7 @@ fn winsorized<C: FVector>(
 ) -> (C, C) {
     let t = m.token();
     let n = cb.len();
+    let cr = Rows::of(cb);
     let pi = conv == Convention::PixInsight;
     let zero = sp::<C>(t, 0.0);
     let one = sp::<C>(t, 1.0);
@@ -523,7 +525,7 @@ fn winsorized<C: FVector>(
     let mut it = 0u32;
     while active.any() {
         let cnt = hi.sub(lo);
-        let mut c = median_range(cb, lo, hi);
+        let mut c = median_range(cr, lo, hi);
         let mut s = match init {
             WinsorInit::Std => {
                 let mean = sum_range(cb, lo, hi).div(cnt);
@@ -585,10 +587,10 @@ fn winsorized<C: FVector>(
         let (vl, vh) = (sp::<C>(t, low), sp::<C>(t, high));
         let (nl, nh) = if pi {
             // (c - x) / s > low, (x - c) / s > high
-            end_scan!(C, cb, lo, hi, |v| c.sub(v).div(s).gt(vl), |w| w.sub(c).div(s).gt(vh))
+            end_scan!(C, cr, lo, hi, |v| c.sub(v).div(s).gt(vl), |w| w.sub(c).div(s).gt(vh))
         } else {
             let (kl, kh) = (vl.mul(s), vh.mul(s));
-            end_scan!(C, cb, lo, hi, |v| c.sub(v).gt(kl), |w| w.sub(c).gt(kh))
+            end_scan!(C, cr, lo, hi, |v| c.sub(v).gt(kl), |w| w.sub(c).gt(kh))
         };
         let nlo = lo.add(nl);
         let nhi = hi.sub(nh);
@@ -729,18 +731,19 @@ fn wins<C: FVector>(x: C, t0: C, t1: C, c: C, c0: C, c1: C, cut: bool) -> C {
 fn percentile<C: FVector>(cb: &[C], m: C, low: f64, high: f64) -> (C, C) {
     let t = m.token();
     let zero = sp::<C>(t, 0.0);
-    let c = median_range(cb, zero, m);
+    let cr = Rows::of(cb);
+    let c = median_range(cr, zero, m);
     let (vl, vh) = (sp::<C>(t, low), sp::<C>(t, high));
     // (c - x) / c > low, (x - c) / c > high
-    let (nl, nh) = end_scan!(C, cb, zero, m, |v| c.sub(v).div(c).gt(vl), |w| w.sub(c).div(c).gt(vh));
+    let (nl, nh) = end_scan!(C, cr, zero, m, |v| c.sub(v).div(c).gt(vl), |w| w.sub(c).div(c).gt(vh));
     (nl, m.sub(nh))
 }
 
 /// Store a vector's lanes as f64 at the start of `out`.
 #[inline(always)]
 fn store_lanes<C: Vector>(v: C, out: &mut [f64]) {
-    let mut a = [C::E::ZERO; MAXL];
-    v.store(&mut a);
+    let va = [v];
+    let a = lanes(&va);
     let out = &mut out[..C::L];
     for i in 0..C::L {
         out[i] = a[i].to_f64();
@@ -771,7 +774,6 @@ pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
     plan: &ClipPlan,
     blk: &Blk<S>,
     scratch: &mut [C],
-    ms: &[usize; MAXL],
 ) {
     debug_assert!(S::L % C::L == 0);
     let n = job.n;
@@ -789,6 +791,7 @@ pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
             *x = load_group::<S, C>(v, g);
         }
         let cb: &[C] = cb;
+        let cr = Rows::of(cb);
         let mut ms_vals: Option<[f64; MAXL]> = None;
         let m: C = load_group::<S, C>(&blk.m, g);
         let uniform = !m.lt(sp::<C>(t, n as f64)).any();
@@ -801,6 +804,7 @@ pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
                 winsorized(cb, m, low, high, max_iters, cutoff, init, convention)
             }
             Rejection::MedianSigma { low, high } => {
+                let ms = lanes_usize(blk.m);
                 let (mut la, mut ha, mut va) = ([C::E::ZERO; MAXL], [C::E::ZERO; MAXL], [0f64; MAXL]);
                 let (mut c32, mut c64) = (Vec::with_capacity(n), Vec::with_capacity(n));
                 for i in 0..C::L {
@@ -834,7 +838,7 @@ pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
                 lanes_f64(r, &mut res);
             }
             Combine::Median => {
-                let r = median_range(cb, lo, hi);
+                let r = median_range(cr, lo, hi);
                 lanes_f64(r, &mut res);
                 // np.median would use (a + b) * 0.5 too; empty ranges are NaN below.
             }
@@ -846,8 +850,8 @@ pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
         }
         // kept value thresholds, for weights and the rejection map
         let nonempty = hi.gt(lo);
-        let tl = C::select(nonempty, rank(cb, lo), sp::<C>(t, f64::INFINITY));
-        let th = C::select(nonempty, rank(cb, hi.sub(sp::<C>(t, 1.0))), sp::<C>(t, f64::NEG_INFINITY));
+        let tl = C::select(nonempty, rank(cr, lo), sp::<C>(t, f64::INFINITY));
+        let th = C::select(nonempty, rank(cr, hi.sub(sp::<C>(t, 1.0))), sp::<C>(t, f64::NEG_INFINITY));
         let empty = nonempty.bits() ^ ((1u64 << C::L) - 1);
         if empty != 0 && ms_vals.is_none() {
             for (i, r) in res.iter_mut().enumerate().take(C::L) {

@@ -5,7 +5,7 @@
 //! dependent gathers, divisions and compares; running both halves through one instruction
 //! stream gives the core two independent chains instead of one after the other.
 
-use super::{FVector, Lanes, Mask, Vector};
+use super::{FVector, Lanes, Mask, Rows, Vector};
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -136,9 +136,10 @@ impl<V: Vector> Vector for Pair<V> {
         PairM(V::mask_none(t), V::mask_none(t))
     }
     #[inline(always)]
-    fn gather_rank_in(e: &[V::E], idx: Self, stride: usize) -> Self {
+    fn gather_rows(rows: Rows<'_, V::E>, idx: Self) -> Self {
         // The second half's lanes start `V::L` elements into each row.
-        Pair(V::gather_rank_in(e, idx.0, stride), V::gather_rank_in(&e[V::L..], idx.1, stride))
+        let (a, b) = rows.split_lanes(V::L);
+        Pair(V::gather_rows(a, idx.0), V::gather_rows(b, idx.1))
     }
 }
 

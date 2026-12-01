@@ -5,7 +5,7 @@
 //! so they compile into these functions with the right instructions.
 
 use crate::clip::ClipPlan;
-use crate::engine::{self, scratch, Blk, Job, Scratch, Unit, MAXL};
+use crate::engine::{self, scratch, Blk, Job, Scratch, Unit};
 use crate::net::{self, NetPlan};
 use crate::rows::RowIo;
 use crate::simd::pair::Pair;
@@ -24,7 +24,6 @@ pub(crate) trait SortVec: Vector {
         plan: &ClipPlan,
         blk: &Blk<Self>,
         scratch: &mut Scratch<A>,
-        ms: &[usize; MAXL],
     );
 }
 
@@ -33,14 +32,7 @@ impl<V: SortVec> SortVec for Pair<V> {
     fn apply_net(_: V::Token, b: &mut [Self], plan: &NetPlan) {
         net::apply_interp::<Self>(b, plan)
     }
-    fn clip<A: Arch<Token = V::Token>>(
-        _: V::Token,
-        _: &Job,
-        _: &ClipPlan,
-        _: &Blk<Self>,
-        _: &mut Scratch<A>,
-        _: &[usize; MAXL],
-    ) {
+    fn clip<A: Arch<Token = V::Token>>(_: V::Token, _: &Job, _: &ClipPlan, _: &Blk<Self>, _: &mut Scratch<A>) {
         unreachable!("paired vectors only run inside a clip")
     }
 }
@@ -55,7 +47,6 @@ pub(crate) trait ClipCompute: crate::simd::Element {
         plan: &ClipPlan,
         blk: &Blk<S>,
         sc: &mut Scratch<A>,
-        ms: &[usize; MAXL],
     );
 }
 
@@ -73,13 +64,12 @@ impl ClipCompute for f32 {
         plan: &ClipPlan,
         blk: &Blk<S>,
         sc: &mut Scratch<A>,
-        ms: &[usize; MAXL],
     ) {
         let len = clip_len(job);
         if plan.f32 {
-            crate::clip::clip_block::<S, A::F32>(job, plan, blk, scratch(&mut sc.f32, len, t), ms)
+            crate::clip::clip_block::<S, A::F32>(job, plan, blk, scratch(&mut sc.f32, len, t))
         } else {
-            crate::clip::clip_block::<S, Pair<A::F64>>(job, plan, blk, scratch(&mut sc.pair, len, t), ms)
+            crate::clip::clip_block::<S, Pair<A::F64>>(job, plan, blk, scratch(&mut sc.pair, len, t))
         }
     }
 }
@@ -91,10 +81,9 @@ impl ClipCompute for f64 {
         plan: &ClipPlan,
         blk: &Blk<S>,
         sc: &mut Scratch<A>,
-        ms: &[usize; MAXL],
     ) {
         // f32 precision needs f32 data (plan.rs), so this is the only instance
-        crate::clip::clip_block::<S, A::F64>(job, plan, blk, scratch(&mut sc.f64, clip_len(job), t), ms)
+        crate::clip::clip_block::<S, A::F64>(job, plan, blk, scratch(&mut sc.f64, clip_len(job), t))
     }
 }
 impl ClipCompute for u16 {
@@ -105,9 +94,8 @@ impl ClipCompute for u16 {
         plan: &ClipPlan,
         blk: &Blk<S>,
         sc: &mut Scratch<A>,
-        ms: &[usize; MAXL],
     ) {
-        crate::clip::clip_block::<S, Pair<A::F64>>(job, plan, blk, scratch(&mut sc.pair, clip_len(job), t), ms)
+        crate::clip::clip_block::<S, Pair<A::F64>>(job, plan, blk, scratch(&mut sc.pair, clip_len(job), t))
     }
 }
 
@@ -119,11 +107,10 @@ fn clip_in<S: SortVec, A: Arch<Token = S::Token>>(
     plan: &ClipPlan,
     blk: &Blk<S>,
     sc: &mut Scratch<A>,
-    ms: &[usize; MAXL],
 ) where
     S::E: ClipCompute,
 {
-    <S::E as ClipCompute>::clip::<S, A>(t, job, plan, blk, sc, ms)
+    <S::E as ClipCompute>::clip::<S, A>(t, job, plan, blk, sc)
 }
 
 /// The three vector types of one ISA, which share its token.
@@ -185,15 +172,8 @@ mod scalar_impl {
                     net::apply::<Self>(b, plan)
                 }
                 #[inline(never)]
-                fn clip<A: Arch<Token = ()>>(
-                    t: (),
-                    job: &Job,
-                    plan: &ClipPlan,
-                    blk: &Blk<Self>,
-                    sc: &mut Scratch<A>,
-                    ms: &[usize; MAXL],
-                ) {
-                    clip_in::<Self, A>(t, job, plan, blk, sc, ms)
+                fn clip<A: Arch<Token = ()>>(t: (), job: &Job, plan: &ClipPlan, blk: &Blk<Self>, sc: &mut Scratch<A>) {
+                    clip_in::<Self, A>(t, job, plan, blk, sc)
                 }
             }
         };
@@ -247,10 +227,9 @@ mod x86 {
                         plan: &ClipPlan,
                         blk: &Blk<Self>,
                         sc: &mut Scratch<A>,
-                        ms: &[usize; MAXL],
                     ) {
                         // SAFETY: the token proves this CPU supports the target features.
-                        unsafe { $clip::<$v, A>(t, job, plan, blk, sc, ms) }
+                        unsafe { $clip::<$v, A>(t, job, plan, blk, sc) }
                     }
                 }
             )*
@@ -265,11 +244,10 @@ mod x86 {
                 plan: &ClipPlan,
                 blk: &Blk<V>,
                 sc: &mut Scratch<A>,
-                ms: &[usize; MAXL],
             ) where
                 V::E: ClipCompute,
             {
-                clip_in::<V, A>(t, job, plan, blk, sc, ms)
+                clip_in::<V, A>(t, job, plan, blk, sc)
             }
             pub(crate) fn $run(t: $tok, job: &Job, io: RowIo<'_>, u: Unit) {
                 // SAFETY: the token proves this CPU supports the target features.
@@ -315,9 +293,8 @@ mod arm {
                     plan: &ClipPlan,
                     blk: &Blk<Self>,
                     sc: &mut Scratch<A>,
-                    ms: &[usize; MAXL],
                 ) {
-                    clip_in::<Self, A>(t, job, plan, blk, sc, ms)
+                    clip_in::<Self, A>(t, job, plan, blk, sc)
                 }
             }
         };
@@ -353,15 +330,8 @@ mod wasm {
                     net::apply::<Self>(b, plan)
                 }
                 #[inline(never)]
-                fn clip<A: Arch<Token = ()>>(
-                    t: (),
-                    job: &Job,
-                    plan: &ClipPlan,
-                    blk: &Blk<Self>,
-                    sc: &mut Scratch<A>,
-                    ms: &[usize; MAXL],
-                ) {
-                    clip_in::<Self, A>(t, job, plan, blk, sc, ms)
+                fn clip<A: Arch<Token = ()>>(t: (), job: &Job, plan: &ClipPlan, blk: &Blk<Self>, sc: &mut Scratch<A>) {
+                    clip_in::<Self, A>(t, job, plan, blk, sc)
                 }
             }
         };

@@ -1,6 +1,6 @@
 //! x86-64 AVX2: 8 f32, 4 f64 or 16 u16 lanes per 256-bit register.
 
-use super::{last_row, value_intrinsics, vector_type, FVector, Mask, Vector};
+use super::{value_intrinsics, vector_type, FVector, Mask, Rows, Vector};
 use core::arch::x86_64::*;
 
 /// Proof that this CPU supports AVX2: [`Avx2::detect`] checks at run time, and
@@ -254,16 +254,17 @@ impl Vector for F32x8 {
         M32(setzero_ps(t), t)
     }
     #[inline(always)]
-    fn gather_rank_in(e: &[f32], idx: Self, stride: usize) -> Self {
+    fn gather_rows(rows: Rows<'_, f32>, idx: Self) -> Self {
         let t = idx.1;
-        let last = last_row(e.len(), 8, stride);
+        assert!(rows.lanes() >= 8, "rows narrower than the vector");
+        let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
         // Clamp into [0, last] (max_ps returns its second operand for a NaN rank), truncate.
         let r = min_ps(t, max_ps(t, idx.0, setzero_ps(t)), set1_ps(t, last as f32));
         let row = mullo_epi32(t, cvttps_epi32(t, r), set1_epi32(t, stride as i32));
         let ix = add_epi32(t, row, setr_epi32(t, 0, 1, 2, 3, 4, 5, 6, 7));
-        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last, which `last_row` puts at
-        // most at e.len() - 8 + 7 (and below 2^24, so the i32 arithmetic is exact): in bounds.
-        // The token proves AVX2.
+        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last and i < 8 <= lanes,
+        // which `Rows` keeps below e.len() <= 2^24 (so the i32 arithmetic is exact): in
+        // bounds. The token proves AVX2.
         F32x8(unsafe { _mm256_i32gather_ps::<4>(e.as_ptr(), ix) }, t)
     }
 }
@@ -348,16 +349,17 @@ impl Vector for F64x4 {
         M64(setzero_pd(t), t)
     }
     #[inline(always)]
-    fn gather_rank_in(e: &[f64], idx: Self, stride: usize) -> Self {
+    fn gather_rows(rows: Rows<'_, f64>, idx: Self) -> Self {
         let t = idx.1;
-        let last = last_row(e.len(), 4, stride);
+        assert!(rows.lanes() >= 4, "rows narrower than the vector");
+        let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
         // Clamp into [0, last] (max_pd returns its second operand for a NaN rank), truncate.
         let r = min_pd(t, max_pd(t, idx.0, setzero_pd(t)), set1_pd(t, last as f64));
         let row = mullo_epi32_128(t, cvttpd_epi32(t, r), set1_epi32_128(t, stride as i32));
         let ix = add_epi32_128(t, row, setr_epi32_128(t, 0, 1, 2, 3));
-        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last, which `last_row` puts at
-        // most at e.len() - 4 + 3 (and below 2^24, so the i32 arithmetic is exact): in bounds.
-        // The token proves AVX2.
+        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last and i < 4 <= lanes,
+        // which `Rows` keeps below e.len() <= 2^24 (so the i32 arithmetic is exact): in
+        // bounds. The token proves AVX2.
         F64x4(unsafe { _mm256_i32gather_pd::<8>(e.as_ptr(), ix) }, t)
     }
 }

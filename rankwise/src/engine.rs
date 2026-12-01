@@ -7,7 +7,7 @@ use crate::net::NetPlan;
 use crate::quantile::{Lerp, QIdx, ScipyLinear};
 use crate::rows::{Frames, OutRow, RowIo};
 use crate::simd::pair::Pair;
-use crate::simd::{lanes, lanes_mut, Element, FVector, Isa, Lanes, Mask, Vector};
+use crate::simd::{lanes, lanes_mut, Element, FVector, Isa, Lanes, Mask, Rows, Vector};
 use crate::spec::{ArgRank, DType};
 use core::any::{Any, TypeId};
 
@@ -113,8 +113,9 @@ pub(crate) struct Unit {
 /// Store a vector's lanes as f64.
 #[inline(always)]
 pub(crate) fn lanes_f64<S: Vector>(v: S, out: &mut [f64; MAXL]) {
-    let mut a = [S::E::ZERO; MAXL];
-    v.store(&mut a);
+    // a view of the vector itself: no zeroed MAXL-element temporary per call
+    let va = [v];
+    let a = lanes(&va);
     for i in 0..S::L {
         out[i] = a[i].to_f64();
     }
@@ -123,8 +124,8 @@ pub(crate) fn lanes_f64<S: Vector>(v: S, out: &mut [f64; MAXL]) {
 /// The lanes of a vector of whole numbers (counts, ranks, frame indices) as `usize`.
 #[inline(always)]
 pub(crate) fn lanes_usize<S: Vector>(v: S) -> [usize; MAXL] {
-    let mut a = [S::E::ZERO; MAXL];
-    v.store(&mut a);
+    let va = [v];
+    let a = lanes(&va);
     let mut r = [0usize; MAXL];
     for i in 0..S::L {
         r[i] = a[i].whole_to_usize();
@@ -831,8 +832,9 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                 // once; (m - 1) / 2 == m / 2 for odd m: np.ma.median's (x + x) / 2.
                 let half = S::splat(t, S::E::from_f64(0.5));
                 let z = S::splat(t, S::E::ZERO);
-                let lo = S::gather_rank(blk.buf, blk.m.sub(S::splat(t, S::E::from_usize(1))).max(z).mul(half));
-                let hi = S::gather_rank(blk.buf, blk.m.mul(half));
+                let rows = Rows::of(blk.buf);
+                let lo = S::gather_rows(rows, blk.m.sub(S::splat(t, S::E::from_usize(1))).max(z).mul(half));
+                let hi = S::gather_rows(rows, blk.m.mul(half));
                 let v = S::select(blk.m.eq(z), S::splat(t, S::E::from_f64(f64::NAN)), lo.add(hi).mul(half));
                 if blk.outs[0].put_vec(blk.p, v, lanes) {
                     return;
@@ -1013,7 +1015,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
             argrank::<S>(job, blk, *rank, *omit, &ms!(), &mut vals);
             blk.outs[0].put(blk.p, &vals, lanes);
         }
-        Kern::Clip(plan) => S::clip::<A>(blk.m.token(), job, plan, blk, sc, &ms!()),
+        Kern::Clip(plan) => S::clip::<A>(blk.m.token(), job, plan, blk, sc),
         Kern::MinMax { .. } | Kern::Arg { .. } => unreachable!(),
     }
 }
@@ -1094,11 +1096,11 @@ pub(crate) fn load_group<S: Vector, C: FVector<Token = S::Token>>(v: &S, g: usiz
         return c; // same type: the whole vector
     }
     let e = &lanes(core::slice::from_ref(v))[g * C::L..][..C::L];
-    let mut t = [C::E::ZERO; MAXL];
-    for i in 0..C::L {
-        t[i] = C::E::from_f64(e[i].to_f64());
+    let mut t = [C::splat(v.token(), C::E::ZERO)];
+    for (d, &x) in lanes_mut(&mut t).iter_mut().zip(e) {
+        *d = C::E::from_f64(x.to_f64());
     }
-    C::load(v.token(), &t)
+    t[0]
 }
 
 /// scipy.stats.median_abs_deviation: median(|x - median(x)|) / scale, in the data's float
