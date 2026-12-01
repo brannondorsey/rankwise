@@ -27,5 +27,5 @@ inherits = "release"
 # which was most of CI's build time. Release and benchmark builds keep `release` and `bench`.
 [profile.ci]
 inherits = "release"
-lto = "off"
+lto = false
 codegen-units = 16
