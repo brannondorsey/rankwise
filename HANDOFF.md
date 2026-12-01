@@ -80,7 +80,7 @@ bash bench/run_all.sh                                     # pins taskset -c 1, t
 JavaScript (`rustup target add wasm32-unknown-unknown wasm32-wasip1`; Node 18+, Bun, Deno):
 
 ```bash
-node rankwise-js/scripts/build.mjs --all [--dev]        # dist/*.wasm + npm/<platform>/ addon (--dev skips LTO)
+node rankwise-js/scripts/build.mjs --all [--dev]        # dist/*.wasm + npm/<platform>/ addon (--dev: `ci` profile, no fat LTO)
 node rankwise-js/test/package.test.mjs                  # pack, local registry, npm/bun install, run, bundle
 python rankwise-js/test/make_fixtures.py                # needs conformance/requirements.txt
 node rankwise-js/test/api.test.mjs && node rankwise-js/test/conformance.test.mjs   # also bun / deno run -A
@@ -203,7 +203,7 @@ Each has a recommendation; go ahead with it unless Brannon says otherwise.
   `planetary-computer`, `rasterio`); CCD frames from Zenodo 3245296; GEFS from dynamical.org.
   All cache under `bench/data/` (gitignored).
 * **Native addon debug builds** overflow Node's 8 MB main-thread stack (unoptimized kernels);
-  `scripts/build.mjs` always builds release (`--dev` only drops LTO).
+  `scripts/build.mjs` always builds optimized code (`--dev` uses the `ci` profile: release without fat LTO).
 * **The registry test serves from its own event loop**: installs there must be async
   (`execFileSync` deadlocks).
 * **WebAssembly tiering.** V8 runs wasm in its baseline compiler until a hot function is
