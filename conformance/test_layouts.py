@@ -83,14 +83,14 @@ def test_out_aliasing_the_input(isa, threads):
 
 
 def test_self_overlapping_out(isa):
-    # every row of `out` is the same memory: rankwise computes into a temporary and copies it
-    # (np.copyto order), so the last row wins, and threads never write the same element
+    # every row of `out` is the same memory: rankwise computes into a temporary and copies it,
+    # so threads never write the same element; which row lands last is NumPy's copy order
     x = data((5, 64, 300))
     buf = np.zeros(300, np.float32)
     out = np.lib.stride_tricks.as_strided(buf, shape=(64, 300), strides=(0, 4), writeable=True)
     want = np.median(x, axis=0)
     rw.median(x, axis=0, out=out, threads=4)
-    identical(buf, want[-1])
+    assert any(np.array_equal(buf, w, equal_nan=True) for w in want)
 
 
 def test_uint8_and_big_endian(isa):

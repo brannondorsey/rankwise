@@ -33,9 +33,11 @@ impl<'a> Trusted<'a> {
     /// The work queue of units `us`, from which any number of threads take units and their
     /// views. Panics unless the units are disjoint (no pixel of a row in two of them).
     pub fn units(self, us: Vec<Unit>) -> Units<'a> {
-        // Units come in row and pixel order, so one pass usually shows they are disjoint (each
-        // unit's own p0 <= p1 is checked when it is taken); otherwise sort a copy.
-        let in_order = us.windows(2).all(|w| w[0].row < w[1].row || (w[0].row == w[1].row && w[0].p1 <= w[1].p0));
+        // Units come in row and pixel order, so one pass usually shows they are disjoint;
+        // otherwise sort a copy. (Each unit's own p0 <= p1 is part of the pass: one with
+        // p1 < p0 between two others would hide their overlap.)
+        let in_order = us.iter().all(|u| u.p0 <= u.p1)
+            && us.windows(2).all(|w| w[0].row < w[1].row || (w[0].row == w[1].row && w[0].p1 <= w[1].p0));
         if !in_order {
             let mut v: Vec<(usize, usize, usize)> = us.iter().map(|u| (u.row, u.p0, u.p1)).collect();
             v.sort_unstable();

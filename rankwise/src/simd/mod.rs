@@ -348,63 +348,71 @@ pub(crate) trait Vector: Lanes {
     }
 }
 
-/// Rows of a buffer to gather from: lane `i < lanes()` of row `r <= last()` is
-/// `elems()[offset() + r * stride() + i]`. Checked once when made (the fields are private and
-/// splitting keeps the bound), so gathers in a loop only clamp:
-/// `offset + last * stride + lanes <= elems.len() <= 2^24`.
-#[derive(Clone, Copy)]
-pub(crate) struct Rows<'a, E> {
-    e: &'a [E],
-    off: usize,
-    stride: usize,
-    l: usize,
-    last: usize,
+/// Its own module, so that only `Rows::new` and `Rows::split_lanes` can make a `Rows`: the
+/// gathers' safety rests on its invariant, and field privacy would otherwise reach every
+/// module under `simd`.
+mod gather_rows {
+    use super::{lanes, Lanes};
+
+    /// Rows of a buffer to gather from: lane `i < lanes()` of row `r <= last()` is
+    /// `elems()[offset() + r * stride() + i]`. Checked once when made (the fields are private and
+    /// splitting keeps the bound), so gathers in a loop only clamp:
+    /// `offset + last * stride + lanes <= elems.len() <= 2^24`.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Rows<'a, E> {
+        e: &'a [E],
+        off: usize,
+        stride: usize,
+        l: usize,
+        last: usize,
+    }
+
+    impl<'a, E> Rows<'a, E> {
+        /// Rows of `l` lanes, `stride` elements apart. Panics if `e` holds no such row, or is too
+        /// large for 32-bit gather indices and ranks exact in f32.
+        #[inline(always)]
+        pub fn new(e: &'a [E], l: usize, stride: usize) -> Self {
+            assert!(l <= e.len() && e.len() <= 1 << 24, "gather buffer size");
+            Rows { e, off: 0, stride, l, last: (e.len() - l) / stride }
+        }
+
+        /// The vectors of `buf` as rows.
+        #[inline(always)]
+        pub fn of<V: Lanes<E = E>>(buf: &'a [V]) -> Self {
+            Rows::new(lanes(buf), V::L, V::L)
+        }
+
+        /// The first `at` lanes of every row, and the rest. Panics if `at > lanes()`.
+        #[inline(always)]
+        pub fn split_lanes(self, at: usize) -> (Self, Self) {
+            assert!(at <= self.l, "split past the lanes");
+            // the second part starts `at` elements later and is `at` lanes narrower: same bound
+            (Rows { l: at, ..self }, Rows { off: self.off + at, l: self.l - at, ..self })
+        }
+
+        #[inline(always)]
+        pub fn elems(&self) -> &'a [E] {
+            self.e
+        }
+        #[inline(always)]
+        pub fn offset(&self) -> usize {
+            self.off
+        }
+        #[inline(always)]
+        pub fn stride(&self) -> usize {
+            self.stride
+        }
+        #[inline(always)]
+        pub fn lanes(&self) -> usize {
+            self.l
+        }
+        #[inline(always)]
+        pub fn last(&self) -> usize {
+            self.last
+        }
+    }
 }
-
-impl<'a, E> Rows<'a, E> {
-    /// Rows of `l` lanes, `stride` elements apart. Panics if `e` holds no such row, or is too
-    /// large for 32-bit gather indices and ranks exact in f32.
-    #[inline(always)]
-    pub fn new(e: &'a [E], l: usize, stride: usize) -> Self {
-        assert!(l <= e.len() && e.len() <= 1 << 24, "gather buffer size");
-        Rows { e, off: 0, stride, l, last: (e.len() - l) / stride }
-    }
-
-    /// The vectors of `buf` as rows.
-    #[inline(always)]
-    pub fn of<V: Lanes<E = E>>(buf: &'a [V]) -> Self {
-        Rows::new(lanes(buf), V::L, V::L)
-    }
-
-    /// The first `at` lanes of every row, and the rest. Panics if `at > lanes()`.
-    #[inline(always)]
-    pub fn split_lanes(self, at: usize) -> (Self, Self) {
-        assert!(at <= self.l, "split past the lanes");
-        // the second part starts `at` elements later and is `at` lanes narrower: same bound
-        (Rows { l: at, ..self }, Rows { off: self.off + at, l: self.l - at, ..self })
-    }
-
-    #[inline(always)]
-    pub fn elems(&self) -> &'a [E] {
-        self.e
-    }
-    #[inline(always)]
-    pub fn offset(&self) -> usize {
-        self.off
-    }
-    #[inline(always)]
-    pub fn stride(&self) -> usize {
-        self.stride
-    }
-    #[inline(always)]
-    pub fn lanes(&self) -> usize {
-        self.l
-    }
-    #[inline(always)]
-    pub fn last(&self) -> usize {
-        self.last
-    }
-}
+pub(crate) use gather_rows::Rows;
 
 /// Most lanes any vector type has (u16 on AVX-512).
 pub(crate) const MAXL: usize = 32;
