@@ -325,7 +325,7 @@ pub(crate) trait Vector: Lanes {
     #[inline(always)]
     fn gather_rows(rows: Rows<'_, Self::E>, idx: Self) -> Self {
         assert!(rows.lanes() >= Self::L, "rows narrower than the vector");
-        let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
+        let (e, off, last, stride) = (rows.elems(), rows.offset(), rows.last(), rows.stride());
         let mut a = [Self::E::ZERO; MAXL];
         idx.store(&mut a);
         let mut r = [Self::E::ZERO; MAXL];
@@ -342,18 +342,20 @@ pub(crate) trait Vector: Lanes {
             };
             // k <= last keeps this in bounds; `get` only spares the loop a panic path, so it
             // vectorizes.
-            r[i] = e.get(k * stride + i).copied().unwrap_or(Self::E::ZERO);
+            r[i] = e.get(off + k * stride + i).copied().unwrap_or(Self::E::ZERO);
         }
         Self::load(idx.token(), &r)
     }
 }
 
 /// Rows of a buffer to gather from: lane `i < lanes()` of row `r <= last()` is
-/// `elems()[r * stride() + i]`. Checked once when made (the fields are private and only
-/// shrink), so gathers in a loop only clamp: `last * stride + lanes <= elems.len() <= 2^24`.
+/// `elems()[offset() + r * stride() + i]`. Checked once when made (the fields are private and
+/// splitting keeps the bound), so gathers in a loop only clamp:
+/// `offset + last * stride + lanes <= elems.len() <= 2^24`.
 #[derive(Clone, Copy)]
 pub(crate) struct Rows<'a, E> {
     e: &'a [E],
+    off: usize,
     stride: usize,
     l: usize,
     last: usize,
@@ -365,7 +367,7 @@ impl<'a, E> Rows<'a, E> {
     #[inline(always)]
     pub fn new(e: &'a [E], l: usize, stride: usize) -> Self {
         assert!(l <= e.len() && e.len() <= 1 << 24, "gather buffer size");
-        Rows { e, stride, l, last: (e.len() - l) / stride }
+        Rows { e, off: 0, stride, l, last: (e.len() - l) / stride }
     }
 
     /// The vectors of `buf` as rows.
@@ -379,12 +381,16 @@ impl<'a, E> Rows<'a, E> {
     pub fn split_lanes(self, at: usize) -> (Self, Self) {
         assert!(at <= self.l, "split past the lanes");
         // the second part starts `at` elements later and is `at` lanes narrower: same bound
-        (Rows { l: at, ..self }, Rows { e: &self.e[at..], l: self.l - at, ..self })
+        (Rows { l: at, ..self }, Rows { off: self.off + at, l: self.l - at, ..self })
     }
 
     #[inline(always)]
     pub fn elems(&self) -> &'a [E] {
         self.e
+    }
+    #[inline(always)]
+    pub fn offset(&self) -> usize {
+        self.off
     }
     #[inline(always)]
     pub fn stride(&self) -> usize {

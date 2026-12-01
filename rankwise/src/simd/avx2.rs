@@ -258,14 +258,15 @@ impl Vector for F32x8 {
         let t = idx.1;
         assert!(rows.lanes() >= 8, "rows narrower than the vector");
         let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
+        let base = e.as_ptr().wrapping_add(rows.offset());
         // Clamp into [0, last] (max_ps returns its second operand for a NaN rank), truncate.
         let r = min_ps(t, max_ps(t, idx.0, setzero_ps(t)), set1_ps(t, last as f32));
         let row = mullo_epi32(t, cvttps_epi32(t, r), set1_epi32(t, stride as i32));
         let ix = add_epi32(t, row, setr_epi32(t, 0, 1, 2, 3, 4, 5, 6, 7));
-        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last and i < 8 <= lanes,
+        // SAFETY: lane i reads e[offset + r * stride + i] with 0 <= r <= last and i < 8 <= lanes,
         // which `Rows` keeps below e.len() <= 2^24 (so the i32 arithmetic is exact): in
         // bounds. The token proves AVX2.
-        F32x8(unsafe { _mm256_i32gather_ps::<4>(e.as_ptr(), ix) }, t)
+        F32x8(unsafe { _mm256_i32gather_ps::<4>(base, ix) }, t)
     }
 }
 impl FVector for F32x8 {
@@ -353,14 +354,15 @@ impl Vector for F64x4 {
         let t = idx.1;
         assert!(rows.lanes() >= 4, "rows narrower than the vector");
         let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
+        let base = e.as_ptr().wrapping_add(rows.offset());
         // Clamp into [0, last] (max_pd returns its second operand for a NaN rank), truncate.
         let r = min_pd(t, max_pd(t, idx.0, setzero_pd(t)), set1_pd(t, last as f64));
         let row = mullo_epi32_128(t, cvttpd_epi32(t, r), set1_epi32_128(t, stride as i32));
         let ix = add_epi32_128(t, row, setr_epi32_128(t, 0, 1, 2, 3));
-        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last and i < 4 <= lanes,
+        // SAFETY: lane i reads e[offset + r * stride + i] with 0 <= r <= last and i < 4 <= lanes,
         // which `Rows` keeps below e.len() <= 2^24 (so the i32 arithmetic is exact): in
         // bounds. The token proves AVX2.
-        F64x4(unsafe { _mm256_i32gather_pd::<8>(e.as_ptr(), ix) }, t)
+        F64x4(unsafe { _mm256_i32gather_pd::<8>(base, ix) }, t)
     }
 }
 impl FVector for F64x4 {

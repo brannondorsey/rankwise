@@ -193,14 +193,15 @@ impl Vector for F32x16 {
         let t = idx.1;
         assert!(rows.lanes() >= 16, "rows narrower than the vector");
         let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
+        let base = e.as_ptr().wrapping_add(rows.offset());
         // Clamp into [0, last] (max_ps returns its second operand for a NaN rank), truncate.
         let r = min_ps(t, max_ps(t, idx.0, setzero_ps(t)), set1_ps(t, last as f32));
         let row = mullo_epi32(t, cvttps_epi32(t, r), set1_epi32(t, stride as i32));
         let ix = add_epi32(t, row, setr_epi32(t, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
-        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last and i < 16 <= lanes,
+        // SAFETY: lane i reads e[offset + r * stride + i] with 0 <= r <= last and i < 16 <= lanes,
         // which `Rows` keeps below e.len() <= 2^24 (so the i32 arithmetic is exact): in
         // bounds. The token proves AVX-512F.
-        F32x16(unsafe { _mm512_i32gather_ps::<4>(ix, e.as_ptr()) }, t)
+        F32x16(unsafe { _mm512_i32gather_ps::<4>(ix, base) }, t)
     }
 }
 impl FVector for F32x16 {
@@ -293,14 +294,15 @@ impl Vector for F64x8 {
         let t = idx.1;
         assert!(rows.lanes() >= 8, "rows narrower than the vector");
         let (e, last, stride) = (rows.elems(), rows.last(), rows.stride());
+        let base = e.as_ptr().wrapping_add(rows.offset());
         // Clamp into [0, last] (max_pd returns its second operand for a NaN rank), truncate.
         let r = min_pd(t, max_pd(t, idx.0, setzero_pd(t)), set1_pd(t, last as f64));
         let row = mullo_epi32_256(t, cvttpd_epi32(t, r), set1_epi32_256(t, stride as i32));
         let ix = add_epi32_256(t, row, setr_epi32_256(t, 0, 1, 2, 3, 4, 5, 6, 7));
-        // SAFETY: lane i reads e[r * stride + i] with 0 <= r <= last and i < 8 <= lanes,
+        // SAFETY: lane i reads e[offset + r * stride + i] with 0 <= r <= last and i < 8 <= lanes,
         // which `Rows` keeps below e.len() <= 2^24 (so the i32 arithmetic is exact): in
         // bounds. The token proves AVX-512F.
-        F64x8(unsafe { _mm512_i32gather_pd::<8>(ix, e.as_ptr()) }, t)
+        F64x8(unsafe { _mm512_i32gather_pd::<8>(ix, base) }, t)
     }
 }
 impl FVector for F64x8 {
