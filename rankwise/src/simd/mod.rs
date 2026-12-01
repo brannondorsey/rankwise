@@ -136,6 +136,11 @@ pub(crate) trait Element: Pod + PartialOrd + Send + Sync + core::fmt::Debug {
     /// `self` truncated toward zero, for small non-negative values (counts and ranks, whole or
     /// halved). Other inputs give an unspecified value.
     fn to_usize(self) -> usize;
+    /// [`Element::to_usize`] for whole numbers (counts, frame indices), a little cheaper.
+    #[inline(always)]
+    fn whole_to_usize(self) -> usize {
+        self.to_usize()
+    }
     fn is_nan(self) -> bool;
 }
 
@@ -171,6 +176,12 @@ impl Element for f32 {
         r.wrapping_sub((t - 8388608.0 > self) as usize)
     }
     #[inline(always)]
+    fn whole_to_usize(self) -> usize {
+        // a whole number in [0, 2^23) needs no rounding fix-up
+        debug_assert!(self >= 0.0 && self <= 65535.0 && self == (self as u32) as f32);
+        ((self + 8388608.0).to_bits() & 0x7f_ffff) as usize
+    }
+    #[inline(always)]
     fn is_nan(self) -> bool {
         self.is_nan()
     }
@@ -199,6 +210,11 @@ impl Element for f64 {
         let t = self + 4503599627370496.0;
         let r = (t.to_bits() & 0xf_ffff_ffff_ffff) as usize;
         r.wrapping_sub((t - 4503599627370496.0 > self) as usize)
+    }
+    #[inline(always)]
+    fn whole_to_usize(self) -> usize {
+        debug_assert!(self >= 0.0 && self <= 65535.0 && self == (self as u32) as f64);
+        ((self + 4503599627370496.0).to_bits() & 0xf_ffff_ffff_ffff) as usize
     }
     #[inline(always)]
     fn is_nan(self) -> bool {

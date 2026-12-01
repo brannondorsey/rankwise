@@ -120,15 +120,22 @@ pub(crate) fn lanes_f64<S: Vector>(v: S, out: &mut [f64; MAXL]) {
     }
 }
 
+/// The lanes of a vector of whole numbers (counts, ranks, frame indices) as `usize`.
 #[inline(always)]
 pub(crate) fn lanes_usize<S: Vector>(v: S) -> [usize; MAXL] {
     let mut a = [S::E::ZERO; MAXL];
     v.store(&mut a);
     let mut r = [0usize; MAXL];
     for i in 0..S::L {
-        r[i] = a[i].to_usize();
+        r[i] = a[i].whole_to_usize();
     }
     r
+}
+
+/// Lanes with fewer than `k` valid values (`m < k`), as bits.
+#[inline(always)]
+fn fewer_than<S: Vector>(m: S, k: usize) -> u64 {
+    m.lt(S::splat(m.token(), S::E::from_usize(k))).bits()
 }
 
 /// Element `lane` of vector `k` of a buffer of vectors.
@@ -771,10 +778,10 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                 let fill = fill_value(job, blk.outs[j].dtype);
                 lanes_f64(blk.buf[r], &mut vals);
                 if blk.any_missing {
-                    let ms = lanes_usize(blk.m);
-                    for i in 0..lanes {
-                        if r >= ms[i] {
-                            vals[i] = fill;
+                    let short = fewer_than(blk.m, r + 1); // rank r is missing
+                    for (i, v) in vals.iter_mut().enumerate().take(lanes) {
+                        if (short >> i) & 1 == 1 {
+                            *v = fill;
                         }
                     }
                 }
@@ -812,10 +819,10 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                     }
                 }
                 if blk.any_missing {
-                    let ms = lanes_usize(blk.m);
-                    for i in 0..lanes {
-                        if ms[i] < n {
-                            vals[i] = f64::NAN;
+                    let short = fewer_than(blk.m, n);
+                    for (i, v) in vals.iter_mut().enumerate().take(lanes) {
+                        if (short >> i) & 1 == 1 {
+                            *v = f64::NAN;
                         }
                     }
                 }
@@ -860,10 +867,10 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                         QIdx::Empty => vals = [f64::NAN; MAXL],
                     }
                     if blk.any_missing {
-                        let ms = lanes_usize(blk.m);
-                        for i in 0..lanes {
-                            if ms[i] < n {
-                                vals[i] = f64::NAN;
+                        let short = fewer_than(blk.m, n);
+                        for (i, v) in vals.iter_mut().enumerate().take(lanes) {
+                            if (short >> i) & 1 == 1 {
+                                *v = f64::NAN;
                             }
                         }
                     }
@@ -993,10 +1000,10 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
             // would fall in the trimmed tail. (Under omit, blocks with missing values take the
             // per-lane arm above.)
             if blk.any_missing || hi == lo {
-                let ms = ms!();
-                for i in 0..lanes {
-                    if ms[i] < n || hi == lo {
-                        vals[i] = f64::NAN;
+                let short = if blk.any_missing { fewer_than(blk.m, n) } else { 0 };
+                for (i, v) in vals.iter_mut().enumerate().take(lanes) {
+                    if (short >> i) & 1 == 1 || hi == lo {
+                        *v = f64::NAN;
                     }
                 }
             }
