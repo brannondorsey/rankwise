@@ -285,24 +285,28 @@ fn anchored<C: FVector>(cb: &[C], m: C, r: C, uniform: bool, p1: &mut [C], p2: &
     let zero = sp::<C>(t, 0.0);
     if uniform {
         let a = n / 2;
-        p1[a] = zero;
-        p2[a] = zero;
+        // Ranks below the anchor run downward from a - 1, the rest upward from a; the two
+        // chains are interleaved (a <= n - a) so their additions overlap.
+        let (cl, cu) = cb.split_at(a);
+        let (p1l, p1u) = p1.split_at_mut(a);
+        let (p2l, p2u) = p2.split_at_mut(a);
+        p1u[0] = zero;
+        p2u[0] = zero;
+        let mut below = cl.iter().rev().zip(p1l.iter_mut().rev().zip(p2l.iter_mut().rev()));
         let (mut d1, mut d2, mut u1, mut u2) = (zero, zero, zero, zero);
-        for i in 0..n - a {
-            if i < a {
-                let k = a - 1 - i;
-                let y = cb[k].sub(r);
+        for ((&x, q1), q2) in cu.iter().zip(&mut p1u[1..]).zip(&mut p2u[1..]) {
+            if let Some((&x, (r1, r2))) = below.next() {
+                let y = x.sub(r);
                 d1 = d1.add(y);
                 d2 = d2.add(y.mul(y));
-                p1[k] = zero.sub(d1);
-                p2[k] = zero.sub(d2);
+                *r1 = zero.sub(d1);
+                *r2 = zero.sub(d2);
             }
-            let k = a + i;
-            let y = cb[k].sub(r);
+            let y = x.sub(r);
             u1 = u1.add(y);
             u2 = u2.add(y.mul(y));
-            p1[k + 1] = u1;
-            p2[k + 1] = u2;
+            *q1 = u1;
+            *q2 = u2;
         }
     } else {
         let a = m.mul(sp::<C>(t, 0.5)).trunc_rank();

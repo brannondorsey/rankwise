@@ -265,18 +265,29 @@ fn load_run<S: Vector, K: MissK, const NORM: bool>(
     let t = nd.token();
     let mut mm = S::mask_none(t);
     let dst = &mut dst[ks.clone()];
+    let rows = frames.block(ks.clone(), off, S::L);
+    // Zips of slice iterators only: they compile to one counted loop.
     macro_rules! body {
         ($pf:expr) => {
-            for ((k, row), d) in ks.clone().zip(frames.block(ks.clone(), off, S::L)).zip(dst.iter_mut()) {
-                if $pf {
-                    prefetch(row.as_ptr().wrapping_byte_add(PREFETCH));
+            if NORM {
+                let (sc, of) = (&sc[ks.clone()], &of[ks.clone()]);
+                for (((d, row), &s), &o) in dst.iter_mut().zip(rows).zip(sc).zip(of) {
+                    if $pf {
+                        prefetch(row.as_ptr().wrapping_byte_add(PREFETCH));
+                    }
+                    let x = norm::<S>(S::load(t, row), s, o);
+                    mm = mm.or(K::mask(x, nd));
+                    *d = x;
                 }
-                let mut x = S::load(t, row);
-                if NORM {
-                    x = norm::<S>(x, sc[k], of[k]);
+            } else {
+                for (d, row) in dst.iter_mut().zip(rows) {
+                    if $pf {
+                        prefetch(row.as_ptr().wrapping_byte_add(PREFETCH));
+                    }
+                    let x = S::load(t, row);
+                    mm = mm.or(K::mask(x, nd));
+                    *d = x;
                 }
-                mm = mm.or(K::mask(x, nd));
-                *d = x;
             }
         };
     }
@@ -737,7 +748,8 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
     let n = job.n;
     let lanes = blk.lanes;
     let mut vals = [0f64; MAXL];
-    let ms = lanes_usize(blk.m);
+    // valid values per lane: all n unless the block has missing values
+    let ms = if blk.any_missing { lanes_usize(blk.m) } else { [n; MAXL] };
     match &job.kern {
         Kern::Select { ranks } => {
             for (j, &r) in ranks.iter().enumerate() {
@@ -932,8 +944,8 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
         Kern::TrimMean { lo, hi, .. } => {
             let mut acc = [0f64; MAXL];
             let mut tmp = [0f64; MAXL];
-            for k in *lo..*hi {
-                lanes_f64(blk.buf[k], &mut tmp);
+            for &v in &blk.buf[*lo..*hi] {
+                lanes_f64(v, &mut tmp);
                 for i in 0..S::L {
                     acc[i] += tmp[i];
                 }

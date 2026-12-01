@@ -7,6 +7,7 @@ use crate::simd::{lanes, Element, Vector};
 use crate::spec::DType;
 use core::any::TypeId;
 use core::marker::PhantomData;
+use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// A job whose caller memory may be accessed: every frame, output and rejection-map address in
@@ -152,7 +153,11 @@ impl<'a> InRows<'a> {
         // Rows [p0, p0 + cnt) are inside rows [0, len), which `Trusted` makes valid,
         // initialized, unwritten `E`s (contiguous and aligned, checked above).
         Some(Frames {
-            ptrs: self.ptrs.iter().map(|&p| p.wrapping_offset(p0 as isize * self.ps) as *const E).collect(),
+            ptrs: self
+                .ptrs
+                .iter()
+                .map(|&p| NonNull::new(p.wrapping_offset(p0 as isize * self.ps) as *mut E))
+                .collect::<Option<_>>()?,
             len: cnt,
             _mem: PhantomData,
         })
@@ -174,38 +179,57 @@ impl<'a> InRows<'a> {
                 let uniform = n > 1
                     && (0..n)
                         .all(|k| src[k] as isize == (src[0] as isize).wrapping_add((k as isize).wrapping_mul(fstep)));
-                if uniform && fstep.unsigned_abs() < ps.unsigned_abs() {
-                    // Frames interleaved (reduced axis innermost): walk pixels, frames inside.
-                    for p in 0..cnt {
-                        let base = src[0].wrapping_offset((t0 + p) as isize * ps);
-                        for (k, row) in tile.chunks_exact_mut(ts).take(n).enumerate() {
-                            // SAFETY: frame k starts `k * fstep` bytes after frame 0 (`uniform`),
-                            // so this is pixel t0 + p < len of frame k, valid for reads
-                            // (`Trusted`); unaligned reads need no alignment.
-                            let v = unsafe {
-                                (base.wrapping_offset((k as isize).wrapping_mul(fstep)) as *const $t).read_unaligned()
-                            };
-                            row[p] = D::from_f64(v.to_f64());
+                // Read pixel p of row `base` (`step` bytes apart) for every element of `dst`.
+                macro_rules! convert {
+                    ($dst:expr, $base:expr, $step:expr) => {
+                        for (p, d) in $dst.iter_mut().enumerate() {
+                            let src = $base.wrapping_offset(p as isize * $step) as *const $t;
+                            // SAFETY: every caller passes a run of pixels in [t0, t0 + cnt) of one
+                            // frame (`base` its first, `step` the pixel stride), all valid for
+                            // reads (`Trusted`); unaligned reads need no alignment.
+                            let v = unsafe { src.read_unaligned() };
+                            *d = D::from_f64(v.to_f64());
                         }
+                    };
+                }
+                const SZ: isize = size_of::<$t>() as isize;
+                if uniform && fstep.unsigned_abs() < ps.unsigned_abs() {
+                    // Frames interleaved (reduced axis innermost): a block of pixels of every
+                    // frame is one contiguous run, so transpose block by block; each block stays
+                    // in L1 while it is read frame by frame.
+                    const PB: usize = 16;
+                    let mut p0 = 0;
+                    while p0 < cnt {
+                        let pb = PB.min(cnt - p0);
+                        for (k, row) in tile.chunks_exact_mut(ts).take(n).enumerate() {
+                            // frame k starts `k * fstep` bytes after frame 0 (`uniform`)
+                            let base = src[0]
+                                .wrapping_offset((t0 + p0) as isize * ps)
+                                .wrapping_offset((k as isize).wrapping_mul(fstep));
+                            match <&mut [D; PB]>::try_from(&mut row[p0..p0 + pb]) {
+                                // a whole block: a fixed count, so the loop unrolls
+                                Ok(d) => convert!(d, base, ps),
+                                Err(_) => convert!(row[p0..p0 + pb], base, ps),
+                            }
+                        }
+                        p0 += pb;
                     }
                 } else {
                     for (k, row) in tile.chunks_exact_mut(ts).take(n).enumerate() {
                         let base = src[k].wrapping_offset(t0 as isize * ps);
                         let dst = &mut row[..cnt];
-                        if ps == size_of::<$t>() as isize && <$t as Element>::DTYPE == D::DTYPE {
+                        if ps == SZ && <$t as Element>::DTYPE == D::DTYPE {
                             // SAFETY: pixels t0..t0 + cnt of frame k are contiguous and valid for
                             // reads (`Trusted`); `dst` is exactly `cnt` elements of the same type,
                             // and a byte copy needs no alignment.
                             unsafe {
                                 core::ptr::copy_nonoverlapping(base, dst.as_mut_ptr() as *mut u8, cnt * size_of::<D>())
                             };
+                        } else if ps == SZ {
+                            // contiguous: a constant stride, so the conversion vectorizes
+                            convert!(dst, base, SZ);
                         } else {
-                            for (p, d) in dst.iter_mut().enumerate() {
-                                let src = base.wrapping_offset(p as isize * ps) as *const $t;
-                                // SAFETY: pixel t0 + p < len of frame k, valid for reads (`Trusted`).
-                                let v = unsafe { src.read_unaligned() };
-                                *d = D::from_f64(v.to_f64());
-                            }
+                            convert!(dst, base, ps);
                         }
                     }
                 }
@@ -223,7 +247,7 @@ impl<'a> InRows<'a> {
 /// `n` rows of `len` elements each, all valid for reads for `'a`: frames read in place
 /// ([`InRows::direct`]) or the rows of a staging tile ([`Frames::tile`]).
 pub(crate) struct Frames<'a, E> {
-    ptrs: Vec<*const E>,
+    ptrs: Vec<NonNull<E>>,
     len: usize,
     _mem: PhantomData<&'a [E]>,
 }
@@ -232,7 +256,7 @@ impl<'a, E: Element> Frames<'a, E> {
     /// Rows `k * ts .. k * ts + len` of `tile`, for `k < n`.
     pub fn tile(tile: &'a [E], n: usize, ts: usize, len: usize) -> Self {
         assert!(len <= ts && n.checked_mul(ts).is_some_and(|x| x <= tile.len()), "tile too small");
-        Frames { ptrs: (0..n).map(|k| tile.as_ptr().wrapping_add(k * ts)).collect(), len, _mem: PhantomData }
+        Frames { ptrs: (0..n).map(|k| NonNull::from(&tile[k * ts..]).cast()).collect(), len, _mem: PhantomData }
     }
 
     /// Elements `off .. off + width` of rows `ks`, in order. Panics if out of range: one check
@@ -242,14 +266,15 @@ impl<'a, E: Element> Frames<'a, E> {
         assert!(off <= self.len && width <= self.len - off, "block out of range");
         self.ptrs[ks].iter().map(move |&p| {
             // SAFETY: both constructors make every pointer the start of `len` valid, initialized
-            // `E`s that nobody writes for `'a`, and off + width <= len.
-            unsafe { core::slice::from_raw_parts(p.wrapping_add(off), width) }
+            // `E`s that nobody writes for `'a`, and off + width <= len, so `add` stays inside
+            // the row. (Non-null pointers spare each step a null test.)
+            unsafe { core::slice::from_raw_parts(p.add(off).as_ptr(), width) }
         })
     }
 
     /// Address of row 0 (for alignment decisions).
     pub fn addr0(&self) -> usize {
-        self.ptrs.first().map_or(0, |&p| p as usize)
+        self.ptrs.first().map_or(0, |p| p.as_ptr() as usize)
     }
 }
 
