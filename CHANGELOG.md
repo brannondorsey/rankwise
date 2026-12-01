@@ -64,10 +64,11 @@ First release of the production library, rebuilt from the `lanestat-proto` proto
   to intrinsic wrappers, the rank gathers (indices clamped into the buffer),
   `#[target_feature]` entry, the lane view of vector slices and one module for caller memory
   (row views that bounds-check before every access, handed to threads one disjoint unit at a
-  time); 403 `unsafe` keywords became 65. Misaligned frames are staged rather than read in
+  time); 403 `unsafe` keywords became 66. Misaligned frames are staged rather than read in
   place. `rw_status_string` takes an `int32_t`, so an out-of-range code is no longer
-  undefined. An `out=` that shares memory with the input is computed through a temporary in
-  Python and refused in JavaScript, instead of racing with the threads reading it.
+  undefined. An `out=` that shares memory with the input (or with itself) is computed through
+  a temporary in Python, and refused by the JavaScript and C entry points, instead of racing
+  with the threads reading it.
 * **Verification.** 1,178-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
   astropy 8.0.2 on every ISA; exhaustive 0-1 principle tests; black-box checks against
   Siril 1.2.1; real-data checks on CCD calibration frames against astropy, ccdproc and Siril,
