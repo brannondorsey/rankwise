@@ -308,14 +308,13 @@ fn fill_missing<S: Vector, K: MissK, const _NORM: bool>(bp: &mut [S], nd: S) -> 
             $c = S::select(mm, $c.add(one), $c);
         }};
     }
-    let mut chunks = bp.chunks_exact_mut(4);
-    for c in &mut chunks {
+    let (chunks, r) = bp.as_chunks_mut::<4>();
+    for c in chunks {
         step!(c0, &mut c[0]);
         step!(c1, &mut c[1]);
         step!(c2, &mut c[2]);
         step!(c3, &mut c[3]);
     }
-    let r = chunks.into_remainder();
     if let Some(x) = r.get_mut(0) {
         step!(c0, x);
     }

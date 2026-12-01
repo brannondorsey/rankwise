@@ -440,23 +440,33 @@ pub(crate) fn execute(v: &[f64], describe_only: bool, resolve: Resolve) -> R<Str
     };
     let rm = p.mask.as_ref().map(|m| RawMask { frames: &mptrs, dtype: m.1, strides: &m.2 });
     // Outputs and rejection-map frames must overlap no input and no other output: threads
-    // read frames while others write. Bounding byte ranges, so a layout interleaved with
-    // another one is refused even when their elements are disjoint.
+    // read frames while others write. Compared as byte ranges, which is exact for the
+    // contiguous arrays the JavaScript layer passes; the frames of a strided rejection map
+    // interleave within one array, so those are not compared with each other.
     let span = |q: *const u8, ext: Option<(isize, isize)>| {
         ext.map(|(lo, hi)| ((q as usize).wrapping_add(lo as usize), (q as usize).wrapping_add(hi as usize)))
     };
+    let overlap = |a: &(usize, usize), b: &(usize, usize)| a.0 < b.1 && b.0 < a.1;
     let reads: Vec<(usize, usize)> = frames.iter().filter_map(|&q| span(q, fext)).collect();
-    let mut writes = Vec::new();
+    let mut writes: Vec<(usize, usize)> = Vec::new();
     for o in outs.iter().filter(|o| !o.ptr.is_null()) {
-        writes.extend(span(o.ptr, extent(&p.shape, o.strides, o.dtype.size())?));
+        let w = span(o.ptr, extent(&p.shape, o.strides, o.dtype.size())?);
+        if w.is_some_and(|w| reads.iter().chain(&writes).any(|r| overlap(r, &w))) {
+            return Err(Fail::Request("an output shares memory with the input or another output".into()));
+        }
+        writes.extend(w);
     }
     if let Some((_, dt, st)) = &p.mask {
         let ext = extent(&p.shape, st, dt.size())?;
-        writes.extend(mptrs.iter().filter_map(|&q| span(q, ext)));
-    }
-    let overlap = |a: &(usize, usize), b: &(usize, usize)| a.0 < b.1 && b.0 < a.1;
-    if writes.iter().enumerate().any(|(i, w)| reads.iter().chain(&writes[..i]).any(|r| overlap(r, w))) {
-        return Err(Fail::Request("an output shares memory with the input or another output".into()));
+        let dense = ext.is_some_and(|(lo, hi)| (hi - lo) as usize == p.shape.iter().product::<usize>() * dt.size());
+        let mut done: Vec<(usize, usize)> = Vec::new();
+        for w in mptrs.iter().filter_map(|&q| span(q, ext)) {
+            let others = reads.iter().chain(&writes).chain(if dense { &done[..] } else { &[] });
+            if others.clone().any(|r| overlap(r, &w)) {
+                return Err(Fail::Request("a rejection-map frame shares memory with the input or an output".into()));
+            }
+            done.push(w);
+        }
     }
     // SAFETY: every region was resolved by the front end for exactly the bytes this layout
     // touches (bounds-checked natively; linear memory in WebAssembly), and no output overlaps

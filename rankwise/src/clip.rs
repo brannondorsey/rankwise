@@ -19,9 +19,9 @@ macro_rules! acc4 {
         let z = sp::<$C>($t, 0.0);
         let (mut a0, mut a1, mut a2, mut a3) = (z, z, z, z);
         // Exact chunks of four: no bounds checks in the loop.
-        let mut chunks = cb.chunks_exact(4);
+        let (chunks, r) = cb.as_chunks::<4>();
         let mut k = 0;
-        for c in &mut chunks {
+        for c in chunks {
             a0 = a0.add({
                 let ($k, $x) = (k, c[0]);
                 $body
@@ -40,7 +40,6 @@ macro_rules! acc4 {
             });
             k += 4;
         }
-        let r = chunks.remainder();
         if let Some(&x) = r.first() {
             a0 = a0.add({
                 let ($k, $x) = (k, x);
@@ -217,15 +216,14 @@ macro_rules! acc4_range {
             }};
         }
         // Exact chunks of four: no bounds checks in the loop.
-        let mut chunks = cb.chunks_exact(4);
-        for c in &mut chunks {
+        let (chunks, r) = cb.as_chunks::<4>();
+        for c in chunks {
             step!(a0, kb, c[0]);
             step!(a1, kb.add(o1), c[1]);
             step!(a2, kb.add(o2), c[2]);
             step!(a3, kb.add(o3), c[3]);
             kb = kb.add(four);
         }
-        let r = chunks.remainder();
         if let Some(&x) = r.first() {
             step!(a0, kb, x);
         }
