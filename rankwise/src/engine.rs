@@ -713,9 +713,12 @@ fn streaming<S: Vector, K: MissK, const NORM: bool>(
                     frozen = frozen.or(mm);
                 }
             }
-            let ix = lanes_usize(idx);
-            for i in 0..lanes {
-                vals[i] = if ix[i] >= n { -1.0 } else { ix[i] as f64 };
+            // frame indices (or SENTINEL) are whole numbers, exact as f64
+            lanes_f64(idx, &mut vals);
+            for v in &mut vals[..lanes] {
+                if *v >= n as f64 {
+                    *v = -1.0;
+                }
             }
             outs[0].put(p, &vals, lanes);
         }
@@ -748,8 +751,17 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
     let n = job.n;
     let lanes = blk.lanes;
     let mut vals = [0f64; MAXL];
-    // valid values per lane: all n unless the block has missing values
-    let ms = if blk.any_missing { lanes_usize(blk.m) } else { [n; MAXL] };
+    // Valid values per lane: all n unless the block has missing values. Computed only where
+    // used: as a select at the top, the conversion ran for every block.
+    macro_rules! ms {
+        () => {
+            if blk.any_missing {
+                lanes_usize(blk.m)
+            } else {
+                [n; MAXL]
+            }
+        };
+    }
     match &job.kern {
         Kern::Select { ranks } => {
             for (j, &r) in ranks.iter().enumerate() {
@@ -759,6 +771,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                 let fill = fill_value(job, blk.outs[j].dtype);
                 lanes_f64(blk.buf[r], &mut vals);
                 if blk.any_missing {
+                    let ms = lanes_usize(blk.m);
                     for i in 0..lanes {
                         if r >= ms[i] {
                             vals[i] = fill;
@@ -799,6 +812,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                     }
                 }
                 if blk.any_missing {
+                    let ms = lanes_usize(blk.m);
                     for i in 0..lanes {
                         if ms[i] < n {
                             vals[i] = f64::NAN;
@@ -818,6 +832,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                 }
                 lanes_f64(v, &mut vals);
             } else {
+                let ms = lanes_usize(blk.m);
                 for i in 0..lanes {
                     let m = ms[i];
                     // (m - 1) / 2 == m / 2 for odd m: np.ma.median's (x + x) / 2
@@ -845,6 +860,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                         QIdx::Empty => vals = [f64::NAN; MAXL],
                     }
                     if blk.any_missing {
+                        let ms = lanes_usize(blk.m);
                         for i in 0..lanes {
                             if ms[i] < n {
                                 vals[i] = f64::NAN;
@@ -853,6 +869,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                     }
                 } else {
                     // Per-lane ranks and weights: gather lane by lane, interpolate as a block.
+                    let ms = lanes_usize(blk.m);
                     let mut a = [0f64; MAXL];
                     let mut b = [0f64; MAXL];
                     let mut t = [0f64; MAXL];
@@ -887,7 +904,17 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
             }
         }
         Kern::Iqr { tlo, thi, sp, scale, omit } => {
+            let ms = ms!();
             let f32m = sp.f32;
+            // Without missing values every lane has all n values: the same ranks everywhere,
+            // so whole vectors convert at once instead of four lookups per lane.
+            let mut whole = [[0f64; MAXL]; 4];
+            if !blk.any_missing {
+                let ((j0, j1, _), (k0, k1, _)) = (tlo[n], thi[n]);
+                for (w, r) in whole.iter_mut().zip([j0, j1, k0, k1]) {
+                    lanes_f64(blk.buf[r], w);
+                }
+            }
             for i in 0..lanes {
                 let m = if *omit { ms[i] } else { n };
                 if m == 0 || (!*omit && ms[i] < n) {
@@ -896,8 +923,14 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                 }
                 let (j0, j1, g0) = tlo[m];
                 let (k0, k1, g1) = thi[m];
-                let q0 = sp.eval(at(blk.buf, j0, i).to_f64(), at(blk.buf, j1, i).to_f64(), g0);
-                let q1 = sp.eval(at(blk.buf, k0, i).to_f64(), at(blk.buf, k1, i).to_f64(), g1);
+                let (q0, q1) = if blk.any_missing {
+                    (
+                        sp.eval(at(blk.buf, j0, i).to_f64(), at(blk.buf, j1, i).to_f64(), g0),
+                        sp.eval(at(blk.buf, k0, i).to_f64(), at(blk.buf, k1, i).to_f64(), g1),
+                    )
+                } else {
+                    (sp.eval(whole[0][i], whole[1][i], g0), sp.eval(whole[2][i], whole[3][i], g1))
+                };
                 vals[i] = if f32m {
                     let mut d = (q1 as f32) - (q0 as f32);
                     if *scale != 1.0 {
@@ -915,6 +948,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
             blk.outs[0].put(blk.p, &vals, lanes);
         }
         Kern::Mad { scale, omit } => {
+            let ms = ms!();
             if job.sdt == DType::F32 {
                 mad::<S, A::F32>(job, blk, scratch(&mut sc.f32, n, blk.m.token()), *scale, *omit, &ms, &mut vals);
             } else {
@@ -925,6 +959,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
         Kern::TrimMean { p, omit, .. } if *omit && blk.any_missing => {
             // scipy.stats.trim_mean(..., nan_policy="omit"): each lane trims int(p * m) of its
             // m valid values from each end (sorted first; missing values sort last).
+            let ms = lanes_usize(blk.m);
             for i in 0..lanes {
                 let m = ms[i];
                 let l = (p * m as f64) as usize;
@@ -958,6 +993,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
             // would fall in the trimmed tail. (Under omit, blocks with missing values take the
             // per-lane arm above.)
             if blk.any_missing || hi == lo {
+                let ms = ms!();
                 for i in 0..lanes {
                     if ms[i] < n || hi == lo {
                         vals[i] = f64::NAN;
@@ -967,10 +1003,10 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
             blk.outs[0].put(blk.p, &vals, lanes);
         }
         Kern::ArgRank { rank, omit } => {
-            argrank::<S>(job, blk, *rank, *omit, &ms, &mut vals);
+            argrank::<S>(job, blk, *rank, *omit, &ms!(), &mut vals);
             blk.outs[0].put(blk.p, &vals, lanes);
         }
-        Kern::Clip(plan) => S::clip::<A>(blk.m.token(), job, plan, blk, sc, &ms),
+        Kern::Clip(plan) => S::clip::<A>(blk.m.token(), job, plan, blk, sc, &ms!()),
         Kern::MinMax { .. } | Kern::Arg { .. } => unreachable!(),
     }
 }
@@ -1075,6 +1111,14 @@ fn mad<S: SortVec, C: SortVec<Token = S::Token> + FVector>(
     let t = blk.m.token();
     let groups = S::L / C::L;
     let d = &mut scratch[..n];
+    // Without missing values every lane has all n values, so the middle ranks are the same in
+    // every lane: read them as whole vectors instead of lane by lane.
+    let uniform = !blk.any_missing;
+    let (mut ulo, mut uhi) = ([S::E::ZERO; MAXL], [S::E::ZERO; MAXL]);
+    if uniform {
+        blk.buf[(n - 1) / 2].store(&mut ulo);
+        blk.buf[n / 2].store(&mut uhi);
+    }
     for g in 0..groups {
         // per-lane median in the compute dtype
         let mut med = [C::E::ZERO; MAXL];
@@ -1083,12 +1127,19 @@ fn mad<S: SortVec, C: SortVec<Token = S::Token> + FVector>(
             let lane = g * C::L + i;
             let m = if omit { ms[lane] } else { n };
             mcnt[i] = C::E::from_usize(m);
+            let (lo, hi) = if uniform {
+                (ulo[lane], uhi[lane])
+            } else if m == 0 {
+                (S::E::ZERO, S::E::ZERO)
+            } else {
+                (at(blk.buf, (m - 1) / 2, lane), at(blk.buf, m / 2, lane))
+            };
             med[i] = if m == 0 {
                 C::E::ZERO
             } else if m % 2 == 1 {
-                C::E::from_f64(at(blk.buf, m / 2, lane).to_f64())
+                C::E::from_f64(hi.to_f64())
             } else {
-                C::E::from_f64(np_mid(at(blk.buf, (m - 1) / 2, lane), at(blk.buf, m / 2, lane)))
+                C::E::from_f64(np_mid(lo, hi))
             };
         }
         let medv = C::load(t, &med);
@@ -1101,6 +1152,11 @@ fn mad<S: SortVec, C: SortVec<Token = S::Token> + FVector>(
             *dk = C::select(valid, dev, inf);
         }
         C::apply_net(t, d, &job.net_bitonic);
+        let (mut dlo, mut dhi) = ([C::E::ZERO; MAXL], [C::E::ZERO; MAXL]);
+        if uniform {
+            d[(n - 1) / 2].store(&mut dlo);
+            d[n / 2].store(&mut dhi);
+        }
         for i in 0..C::L {
             let lane = g * C::L + i;
             if lane >= blk.lanes {
@@ -1112,7 +1168,8 @@ fn mad<S: SortVec, C: SortVec<Token = S::Token> + FVector>(
                 vals[lane] = f64::NAN;
                 continue;
             }
-            let r = if m % 2 == 1 { at(d, m / 2, i).to_f64() } else { np_mid(at(d, (m - 1) / 2, i), at(d, m / 2, i)) };
+            let (lo, hi) = if uniform { (dlo[i], dhi[i]) } else { (at(d, (m - 1) / 2, i), at(d, m / 2, i)) };
+            let r = if m % 2 == 1 { hi.to_f64() } else { np_mid(lo, hi) };
             vals[lane] = if TypeId::of::<C::E>() == TypeId::of::<f32>() {
                 ((r as f32) / (scale as f32)) as f64
             } else {

@@ -41,8 +41,8 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - name: Oracle with debug assertions and the standard library's UB checks
-        run: cargo test -p rankwise --test oracle
+      - name: Tests with debug assertions and the standard library's UB checks
+        run: cargo test -p rankwise --tests
         env:
           # unoptimized, the deep unrolled networks need more than the default thread stack
           RUST_MIN_STACK: "268435456"

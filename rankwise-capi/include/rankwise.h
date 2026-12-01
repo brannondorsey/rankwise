@@ -20,7 +20,7 @@ typedef enum {
   RW_ERR_DEPTH = 1,
   // Sizes disagree.
   RW_ERR_SHAPE = 2,
-  // A parameter is out of range.
+  // A parameter is out of range, or an output overlaps a frame or another output.
   RW_ERR_PARAM = 3,
   // Unsupported dtype for this operation.
   RW_ERR_DTYPE = 4,

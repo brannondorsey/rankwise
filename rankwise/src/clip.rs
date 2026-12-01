@@ -186,7 +186,8 @@ fn final_range<C: FVector>(cb: &[C], m: C, lo: C, hi: C, lb: C, ub: C) -> (C, C)
 
 #[inline(always)]
 fn in_range<C: Vector>(k: usize, lo: C, hi: C) -> C::M {
-    let kk = sp::<C>(lo.token(), k as f64);
+    // (ranks are far below 2^32; through u32 the conversion is a single signed instruction)
+    let kk = sp::<C>(lo.token(), k as u32 as f64);
     kk.lt(hi).andnot(kk.lt(lo))
 }
 
@@ -314,7 +315,7 @@ fn anchored<C: FVector>(cb: &[C], m: C, r: C, uniform: bool, p1: &mut [C], p2: &
         p1[0] = zero;
         p2[0] = zero;
         for (k, &x) in cb.iter().enumerate() {
-            let kk = sp::<C>(t, k as f64);
+            let kk = sp::<C>(t, k as u32 as f64);
             let y = C::select(kk.lt(m).andnot(kk.lt(a)), x.sub(r), zero);
             u1 = u1.add(y);
             u2 = u2.add(y.mul(y));
@@ -323,7 +324,7 @@ fn anchored<C: FVector>(cb: &[C], m: C, r: C, uniform: bool, p1: &mut [C], p2: &
         }
         let (mut d1, mut d2) = (zero, zero);
         for (k, &x) in cb.iter().enumerate().rev() {
-            let below = sp::<C>(t, k as f64).lt(a);
+            let below = sp::<C>(t, k as u32 as f64).lt(a);
             let y = C::select(below, x.sub(r), zero);
             d1 = d1.add(y);
             d2 = d2.add(y.mul(y));

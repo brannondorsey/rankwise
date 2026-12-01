@@ -233,14 +233,26 @@ def _shares(o, arrays) -> bool:
     return any(x is not None and np.may_share_memory(o, x) for x in arrays)
 
 
+def _self_overlaps(o) -> bool:
+    """Whether two elements of `o` share memory (a zero stride, or strides that interleave)."""
+    dims = sorted((abs(st), n) for st, n in zip(o.strides, o.shape) if n > 1)
+    extent = o.itemsize
+    for st, n in dims:
+        if st < extent:
+            return True
+        extent = st * (n - 1) + extent
+    return False
+
+
 def _unalias(outs, keep):
-    """The kernels need outputs that overlap neither the input nor each other (threads read
-    frames while others write outputs). Returns the arrays to write, with a temporary in place
-    of each aliased one, and the (output, temporary) pairs to copy back afterwards."""
+    """The kernels need outputs that overlap neither the input, each other nor themselves
+    (threads read frames while others write outputs). Returns the arrays to write, with a
+    temporary in place of each aliased one, and the (output, temporary) pairs to copy back
+    afterwards."""
     srcs = keep if isinstance(keep, list) else [keep]
     work, back = [], []
     for i, o in enumerate(outs):
-        if o is not None and (_shares(o, srcs) or _shares(o, outs[:i])):
+        if o is not None and (_shares(o, srcs) or _shares(o, outs[:i]) or _self_overlaps(o)):
             t = np.empty(o.shape, o.dtype)
             work.append(t)
             back.append((o, t))

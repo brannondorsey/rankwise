@@ -2,7 +2,9 @@
 //!
 //! Every function takes `n` frame pointers of `npix` contiguous values each (one per frame,
 //! no copies), writes into caller-owned outputs and returns an [`rw_status`]. Inputs are
-//! validated before any kernel runs; no Rust panic ever crosses the boundary.
+//! validated before any kernel runs; no Rust panic ever crosses the boundary. Outputs (and
+//! rejection-map frames) must not overlap the frames or each other: such calls return
+//! `RW_ERR_PARAM`, since threads read frames while others write.
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
@@ -22,7 +24,7 @@ pub enum rw_status {
     RW_ERR_DEPTH = 1,
     /// Sizes disagree.
     RW_ERR_SHAPE = 2,
-    /// A parameter is out of range.
+    /// A parameter is out of range, or an output overlaps a frame or another output.
     RW_ERR_PARAM = 3,
     /// Unsupported dtype for this operation.
     RW_ERR_DTYPE = 4,
@@ -177,6 +179,19 @@ unsafe fn run(
         }
         _ => None,
     };
+    // Every region here is contiguous: refuse a write region that overlaps a frame or an
+    // earlier write region (threads read frames while others write outputs).
+    let span = |p: *const u8, bytes: usize| (p as usize, (p as usize).wrapping_add(bytes));
+    let reads: Vec<(usize, usize)> = fr.iter().map(|&p| span(p, npix * dtype.size())).collect();
+    let mut writes: Vec<(usize, usize)> = Vec::new();
+    let mask_frames = mref.map_or(&[][..], |m| m.frames);
+    let regions = outs.iter().filter(|(p, _)| !p.is_null()).map(|&(p, d)| span(p, npix * d.size()));
+    for w in regions.chain(mask_frames.iter().map(|&p| span(p, npix))) {
+        if w.0 < w.1 && reads.iter().chain(&writes).any(|r| r.0 < w.1 && w.0 < r.1) {
+            return rw_status::RW_ERR_PARAM;
+        }
+        writes.push(w);
+    }
     match reduce_raw(&stack, op, &raw, mref, o) {
         Ok(()) => rw_status::RW_OK,
         Err(e) => status(e),
@@ -673,6 +688,22 @@ pub unsafe extern "C" fn rw_clip_combine_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An output inside a frame (or another output) is refused before anything is written.
+    #[test]
+    fn overlapping_outputs_are_param_errors() {
+        let mut store: Vec<f32> = (0..5 * 64).map(|i| i as f32).collect();
+        let base = store.as_mut_ptr();
+        let ptrs: Vec<*const f32> = (0..5).map(|k| base.wrapping_add(k * 64) as *const f32).collect();
+        let before = store.clone();
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 5, 64, base.wrapping_add(64 + 16)) };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        assert_eq!(store, before);
+        let mut out = vec![0f32; 64];
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 5, 64, out.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(out[0], 128.0);
+    }
     #[test]
     fn clip_mean_roundtrip() {
         let frames: Vec<Vec<f32>> = (0..9).map(|k| vec![if k == 4 { 1000.0 } else { k as f32 }; 33]).collect();

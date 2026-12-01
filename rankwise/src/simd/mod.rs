@@ -60,8 +60,8 @@ macro_rules! vector_type {
         pub(crate) struct $name($reg, $tok);
         // SAFETY: `$reg` is plain data (the `Pod` bound) and the token is zero-sized (or
         // `repr(transparent)` would not compile), so every bit pattern of a `$name` is valid;
-        // `$e` is an `Element`, also `Pod`. `lanes` checks at compile time that `$name` is
-        // exactly `$l` `$e`s in size and at least as aligned.
+        // `$e` is an `Element`, also `Pod`. The assertion below checks at compile time that
+        // `$name` is exactly `$l` `$e`s in size and at least as aligned.
         unsafe impl $crate::simd::Lanes for $name
         where
             $reg: $crate::simd::Pod,
@@ -69,6 +69,9 @@ macro_rules! vector_type {
             type E = $e;
             const L: usize = $l;
         }
+        const _: () = assert!(
+            size_of::<$name>() == $l * size_of::<$e>() && align_of::<$name>() >= align_of::<$e>()
+        );
     };
 }
 pub(crate) use vector_type;
@@ -128,6 +131,7 @@ pub(crate) trait Element: Pod + PartialOrd + Send + Sync + core::fmt::Debug {
     const ZERO: Self;
     fn to_f64(self) -> f64;
     fn from_f64(x: f64) -> Self;
+    /// `x` (below 2^32: counts, ranks and frame indices) in this type.
     fn from_usize(x: usize) -> Self;
     /// `self` truncated toward zero, for small non-negative values (counts and ranks, whole or
     /// halved). Other inputs give an unspecified value.
@@ -149,7 +153,10 @@ impl Element for f32 {
     }
     #[inline(always)]
     fn from_usize(x: usize) -> Self {
-        x as f32
+        // Counts, ranks and frame indices are far below 2^32; through u32 the conversion is
+        // one signed instruction instead of the unsigned 64-bit sequence.
+        debug_assert!(x <= u32::MAX as usize);
+        x as u32 as f32
     }
     #[inline(always)]
     fn to_usize(self) -> usize {
@@ -157,8 +164,8 @@ impl Element for f32 {
         debug_assert!(self >= 0.0 && self <= 65535.0);
         // Adding 2^23 rounds a value in [0, 2^23) to an integer in the low mantissa bits;
         // stepping back where that rounded up truncates toward zero. Exact, branchless and
-        // vectorizable, unlike a saturating `as` cast. Other inputs give some value up to
-        // 2^23, which indexing then bounds-checks.
+        // vectorizable, unlike a saturating `as` cast. Outside [0, 2^23 - 0.5) the result is
+        // arbitrary (up to usize::MAX), never UB: callers index with it through checks.
         let t = self + 8388608.0;
         let r = (t.to_bits() & 0x7f_ffff) as usize;
         r.wrapping_sub((t - 8388608.0 > self) as usize)
@@ -182,12 +189,13 @@ impl Element for f64 {
     }
     #[inline(always)]
     fn from_usize(x: usize) -> Self {
-        x as f64
+        debug_assert!(x <= u32::MAX as usize);
+        x as u32 as f64
     }
     #[inline(always)]
     fn to_usize(self) -> usize {
         debug_assert!(self >= 0.0 && self <= 65535.0);
-        // As for f32, with 2^52.
+        // As for f32, with 2^52 (arbitrary outside [0, 2^52 - 0.5)).
         let t = self + 4503599627370496.0;
         let r = (t.to_bits() & 0xf_ffff_ffff_ffff) as usize;
         r.wrapping_sub((t - 4503599627370496.0 > self) as usize)
@@ -308,18 +316,19 @@ pub(crate) trait Vector: Lanes {
     #[inline(always)]
     fn gather_rank_in(e: &[Self::E], idx: Self, stride: usize) -> Self {
         let last = last_row(e.len(), Self::L, stride);
-        let lastf = Self::E::from_usize(last);
         let mut a = [Self::E::ZERO; MAXL];
         idx.store(&mut a);
         let mut r = [Self::E::ZERO; MAXL];
         for i in 0..Self::L {
-            let x = a[i];
-            let k = if x >= lastf {
-                last
-            } else if x >= Self::E::ZERO {
-                x.to_usize()
-            } else {
+            // In f64, where every element type and every row count (below 2^24) is exact: the
+            // same clamp and truncation as the AVX gathers.
+            let x = a[i].to_f64();
+            let k = if !(x >= 0.0) {
                 0
+            } else if x >= last as f64 {
+                last
+            } else {
+                x as u32 as usize
             };
             // k <= last keeps this in bounds; `get` only spares the loop a panic path, so it
             // vectorizes.

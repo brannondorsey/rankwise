@@ -33,9 +33,14 @@ impl<'a> Trusted<'a> {
     /// The work queue of units `us`, from which any number of threads take units and their
     /// views. Panics unless the units are disjoint (no pixel of a row in two of them).
     pub fn units(self, us: Vec<Unit>) -> Units<'a> {
-        let mut v: Vec<(usize, usize, usize)> = us.iter().map(|u| (u.row, u.p0, u.p1)).collect();
-        v.sort_unstable();
-        assert!(v.windows(2).all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1), "overlapping units");
+        // Units come in row and pixel order, so one pass usually shows they are disjoint (each
+        // unit's own p0 <= p1 is checked when it is taken); otherwise sort a copy.
+        let in_order = us.windows(2).all(|w| w[0].row < w[1].row || (w[0].row == w[1].row && w[0].p1 <= w[1].p0));
+        if !in_order {
+            let mut v: Vec<(usize, usize, usize)> = us.iter().map(|u| (u.row, u.p0, u.p1)).collect();
+            v.sort_unstable();
+            assert!(v.windows(2).all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1), "overlapping units");
+        }
         Units { job: self.0, us, next: AtomicUsize::new(0) }
     }
 }
@@ -91,7 +96,7 @@ fn unit_io(job: &Job, u: Unit) -> RowIo<'_> {
                 dtype,
                 ps: job.space.out_ps[j],
                 lo,
-                hi,
+                span: hi - lo,
                 _job: PhantomData,
             })
             .collect(),
@@ -103,7 +108,7 @@ fn unit_io(job: &Job, u: Unit) -> RowIo<'_> {
                     dtype: DType::U8,
                     ps: job.space.mask_ps,
                     lo,
-                    hi,
+                    span: hi - lo,
                     _job: PhantomData,
                 })
                 .collect(),
@@ -286,12 +291,20 @@ pub(crate) struct OutRow<'a> {
     ptr: *mut u8,
     pub dtype: DType,
     ps: isize,
+    /// The unit's pixels: `lo .. lo + span`.
     lo: usize,
-    hi: usize,
+    span: usize,
     _job: PhantomData<&'a Job>,
 }
 
 impl OutRow<'_> {
+    /// Whether pixels `p .. p + n` are in this unit (two compares).
+    #[inline(always)]
+    fn holds(&self, p: usize, n: usize) -> bool {
+        let off = p.wrapping_sub(self.lo); // huge when p < lo
+        off <= self.span && n <= self.span - off
+    }
+
     /// Write `vals[..lanes]` (exactly representable in the destination, or rounded once) to
     /// pixels `p .. p + lanes`. Panics if they are outside the unit.
     #[inline(always)]
@@ -299,7 +312,7 @@ impl OutRow<'_> {
         if self.ptr.is_null() {
             return;
         }
-        assert!(lanes <= MAXL && self.lo <= p && p <= self.hi && lanes <= self.hi - p, "pixels outside the unit");
+        assert!(self.holds(p, lanes), "pixels outside the unit");
         let (base, ps) = (self.ptr.wrapping_offset(p as isize * self.ps), self.ps);
         macro_rules! w {
             ($t:ty, $conv:expr) => {{
@@ -349,7 +362,7 @@ impl OutRow<'_> {
         if self.ptr.is_null() {
             return true;
         }
-        assert!(self.lo <= p && p <= self.hi && V::L <= self.hi - p, "pixels outside the unit");
+        assert!(self.holds(p, V::L), "pixels outside the unit");
         let src = [v];
         let src = lanes(&src);
         // SAFETY: pixels p .. p + L are in this unit (checked above) and contiguous (the pixel
@@ -373,10 +386,7 @@ impl OutRow<'_> {
         if self.ptr.is_null() {
             return;
         }
-        assert!(
-            self.dtype == DType::U8 && self.lo <= p && p <= self.hi && v.len() <= self.hi - p,
-            "pixels outside the unit"
-        );
+        assert!(self.dtype == DType::U8 && self.holds(p, v.len()), "pixels outside the unit");
         let base = self.ptr.wrapping_offset(p as isize * self.ps);
         for (i, &x) in v.iter().enumerate() {
             // SAFETY: pixel p + i is in this unit (checked above), of a byte row `Trusted` makes
