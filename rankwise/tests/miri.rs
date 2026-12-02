@@ -254,7 +254,7 @@ fn misaligned_outputs() {
     // SAFETY: as above.
     unsafe { reduce_raw(&stack, &Op::ArgMax, &raws, None, &opts(1, Staging::Auto)) }.unwrap();
     for p in 0..npix {
-        let best = (0..n).reduce(|b, k| if d64[k][p] > d64[b][p] { k } else { b }).unwrap();
+        let best = (0..n).reduce(|b, k| if value(k, p) > value(b, p) { k } else { b }).unwrap();
         assert_eq!(i64::from_ne_bytes(read8(&bytes, p)), best as i64);
     }
     let d16: Vec<Vec<u16>> = (0..n).map(|k| (0..npix).map(|p| value(k, p) as u16).collect()).collect();
