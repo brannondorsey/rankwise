@@ -68,7 +68,10 @@ First release of the production library, rebuilt from the `lanestat-proto` proto
   place. `rw_status_string` takes an `int32_t`, so an out-of-range code is no longer
   undefined. An `out=` that shares memory with the input (or with itself) is computed through
   a temporary in Python, and refused by the JavaScript and C entry points, instead of racing
-  with the threads reading it.
+  with the threads reading it. The Python extension takes the arrays themselves, not
+  addresses: it reads each array's memory from NumPy's own `ndarray.__array_struct__` and
+  checks every frame, output and rejection-map layout against it (in bounds, outputs
+  writeable, no write overlapping a read, another write or itself) before any kernel runs.
 * **Verification.** 1,178-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
   astropy 8.0.2 on every ISA; exhaustive 0-1 principle tests; black-box checks against
   Siril 1.2.1; real-data checks on CCD calibration frames against astropy, ccdproc and Siril,
