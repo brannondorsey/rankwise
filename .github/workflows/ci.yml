@@ -47,6 +47,28 @@ jobs:
           # unoptimized, the deep unrolled networks need more than the default thread stack
           RUST_MIN_STACK: "268435456"
 
+  miri:
+    name: Miri (portable path)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      # Miri checks every read and write for bounds, alignment, provenance and data races. It
+      # runs the portable ISA (it has no AVX); rankwise/tests/miri.rs covers each way the engine
+      # touches caller memory, and the C ABI tests cover its overlap checks.
+      - name: Core (unit tests and tests/miri.rs)
+        run: cargo miri test -p rankwise --lib --test miri
+        env:
+          # The job still keeps addresses as integers; strict provenance once they are pointers.
+          MIRIFLAGS: -Zmiri-permissive-provenance
+      - name: C ABI
+        run: cargo miri test -p rankwise-capi
+        env:
+          MIRIFLAGS: -Zmiri-permissive-provenance
+
   msrv:
     name: MSRV (1.89)
     runs-on: ubuntu-latest
