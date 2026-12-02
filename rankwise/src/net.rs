@@ -12,8 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 include!(concat!(env!("OUT_DIR"), "/unrolled.rs"));
 
-/// A comparator list whose wire indices are all below `wires` (checked once, here), so the
-/// interpreter can run it without a bounds check per comparator.
+/// A comparator list whose wire indices are all below `wires` (checked once, here).
 #[derive(Debug)]
 pub struct Comparators {
     wires: usize,
@@ -162,20 +161,35 @@ pub fn bitonic_plan(n: usize) -> NetPlan {
     }
 }
 
+/// Elements a buffer should hold for an `n`-wire network: `n` rounded up to a power of two, so
+/// interpreted levels run without a bounds check per comparator (see `interp`). The elements
+/// past `n` are never touched.
+pub fn net_len(n: usize) -> usize {
+    n.max(1).next_power_of_two()
+}
+
 /// Run `net` on `b[..net.wires]` (panics if `b` is shorter).
 #[inline(always)]
 fn interp<V: Vector>(b: &mut [V], net: &Comparators) {
-    let b = &mut b[..net.wires];
-    for &(i, j) in &net.list {
-        let (i, j) = (i as usize, j as usize);
-        // SAFETY: `Comparators::new` checked i, j < wires, and `b` has exactly `wires` elements.
-        // (Checked indexing here cost the interpreted merge levels of deep stacks two
-        // compare-and-branches per comparator.)
-        unsafe {
-            let (x, y) = (*b.get_unchecked(i), *b.get_unchecked(j));
-            *b.get_unchecked_mut(i) = x.min(y);
-            *b.get_unchecked_mut(j) = x.max(y);
-        }
+    // Wire indices are below `wires` (`Comparators::new`), so masking them with `P - 1` (P:
+    // `wires` rounded up to a power of two) leaves them unchanged. Given P elements, the
+    // compiler sees every masked index is in bounds and drops the per-comparator checks (two
+    // compare-and-branches each; the interpreted merge levels of deep stacks are mostly
+    // those). With fewer, index with checks.
+    let mask = net.wires.next_power_of_two() - 1;
+    match b.get_mut(..=mask) {
+        Some(b) => compare_all(b, &net.list, |i| i as usize & mask),
+        None => compare_all(&mut b[..net.wires], &net.list, |i| i as usize),
+    }
+}
+
+#[inline(always)]
+fn compare_all<V: Vector>(b: &mut [V], list: &[Comparator], ix: impl Fn(u16) -> usize) {
+    for &(i, j) in list {
+        let (i, j) = (ix(i), ix(j));
+        let (x, y) = (b[i], b[j]);
+        b[i] = x.min(y);
+        b[j] = x.max(y);
     }
 }
 
@@ -201,8 +215,8 @@ pub fn apply<V: Vector>(b: &mut [V], plan: &NetPlan) {
             }
         }
         NetPlan::Hybrid { n, chunk, suffix } => {
-            let b = &mut b[..*n];
             if V::UNROLL > 0 {
+                let b = &mut b[..*n];
                 let mut s = 0;
                 while s < *n {
                     let w = (*n - s).min(*chunk);
@@ -210,6 +224,7 @@ pub fn apply<V: Vector>(b: &mut [V], plan: &NetPlan) {
                     s += w;
                 }
             }
+            // all of `b`: `net_len(n)` elements let the interpreter skip bounds checks
             interp(b, suffix);
         }
         NetPlan::Interp(net) => interp(b, net),
