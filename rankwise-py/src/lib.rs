@@ -7,9 +7,9 @@
 //! NumPy's own `ndarray` descriptors), outputs must be writeable, and written regions may not
 //! overlap anything else (see [`Regions`]).
 
+use core::ffi::{c_char, c_int, c_void};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use core::ffi::{c_char, c_int, c_void};
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyRange, PyRangeMethods};
 use rankwise::{
     presets, reduce_raw, ArgRank, Center, Clip, Combine, DType, Error, Isa, NanPolicy, Normalize, Op, Options,
@@ -183,12 +183,16 @@ fn parse_opts(d: &Bound<'_, PyDict>) -> PyResult<Options> {
     })
 }
 
-/// The bytes one NumPy array spans: `[lo, hi)` around element 0 at `base`.
+/// One NumPy array as NumPy describes it: the bytes it spans (`[lo, hi)` around element 0 at
+/// `base`), whether it may be written, and its element kind and size.
 struct Span {
     base: usize,
     lo: i128,
     hi: i128,
     writeable: bool,
+    /// NumPy's kind character (`f`, `u`, `i`, `b`, ...)
+    kind: u8,
+    item: usize,
 }
 
 /// `numpy.ndarray` and its `__array_struct__` descriptor, looked up once per interpreter.
@@ -207,12 +211,13 @@ struct PyArrayInterface {
     data: *mut c_void,
     descr: *mut c_void,
 }
+const NPY_ARRAY_NOTSWAPPED: c_int = 0x0200;
 const NPY_ARRAY_WRITEABLE: c_int = 0x0400;
 
-/// Address, shape, strides, item size and writeability of `a`, read through `numpy.ndarray`'s
-/// own `__array_struct__` descriptor (a subclass cannot override it), so they describe memory
-/// NumPy owns. (Its dict twin, `__array_interface__`, costs 8 times as much: a frame list
-/// pays it per frame.)
+/// Address, extent, element kind and size and writeability of `a`, read through
+/// `numpy.ndarray`'s own `__array_struct__` descriptor (a subclass cannot override it), so they
+/// describe memory NumPy owns. (Its dict twin, `__array_interface__`, costs 8 times as much: a
+/// frame list pays it per frame.) Runs no Python code of the caller's.
 fn span(a: &Bound<'_, PyAny>) -> PyResult<Span> {
     let py = a.py();
     let (nd, get) = NDARRAY.get_or_try_init(py, || -> PyResult<_> {
@@ -228,37 +233,53 @@ fn span(a: &Bound<'_, PyAny>) -> PyResult<Span> {
     // SAFETY: `ndarray.__array_struct__` (NumPy's own descriptor, not an override) returns a
     // capsule holding a `PyArrayInterface` that lives as long as the capsule, which `caps`
     // holds; NumPy fills `shape` and `strides` with `nd` entries each (checked non-null).
-    let (two, item, flags, base, shape, strides) = unsafe {
+    let (two, kind, item, flags, base, shape, strides) = unsafe {
         let s = p.as_ref();
         let n = usize::try_from(s.nd).unwrap_or(0);
-        let dims = |q: *const isize| if q.is_null() || n == 0 { vec![] } else { core::slice::from_raw_parts(q, n).to_vec() };
-        (s.two, s.itemsize, s.flags, s.data.addr(), dims(s.shape), dims(s.strides))
+        let dims =
+            |q: *const isize| if q.is_null() || n == 0 { vec![] } else { core::slice::from_raw_parts(q, n).to_vec() };
+        (s.two, s.typekind as u8, s.itemsize, s.flags, s.data.addr(), dims(s.shape), dims(s.strides))
     };
     let item = usize::try_from(item).unwrap_or(0);
     if two != 2 || shape.len() != strides.len() || item == 0 {
         return Err(PyTypeError::new_err("unexpected NumPy array interface"));
     }
+    // numbers in native byte order only: no object pointers, strings or swapped bytes
+    if !matches!(kind, b'f' | b'u' | b'i' | b'b') || flags & NPY_ARRAY_NOTSWAPPED == 0 {
+        return Err(PyTypeError::new_err("arrays must hold numbers in native byte order"));
+    }
     let shape: Vec<usize> = shape.iter().map(|&d| d.max(0) as usize).collect();
-    let (lo, hi) = extent(base as i128, &shape, &strides, item).unwrap_or((base as i128, base as i128));
-    Ok(Span { base, lo, hi, writeable: flags & NPY_ARRAY_WRITEABLE != 0 })
+    let (lo, hi) = extent(base as i128, &shape, &strides, item)?.unwrap_or((base as i128, base as i128));
+    Ok(Span { base, lo, hi, writeable: flags & NPY_ARRAY_WRITEABLE != 0, kind, item })
+}
+
+/// NumPy's kind character for `d`.
+fn kind_of(d: DType) -> u8 {
+    match d {
+        DType::F32 | DType::F64 => b'f',
+        DType::U16 | DType::U8 => b'u',
+        DType::I32 | DType::I64 => b'i',
+        DType::Bool => b'b',
+    }
 }
 
 /// Bytes `[lo, hi)` that elements of `item` bytes at `start + sum(i_d * strides[d])` reach, for
-/// every index below `shape`; `None` when the shape is empty. (i128: no overflow.)
-fn extent(start: i128, shape: &[usize], strides: &[isize], item: usize) -> Option<(i128, i128)> {
+/// every index below `shape`; `None` when the shape is empty. Fails rather than wrap.
+fn extent(start: i128, shape: &[usize], strides: &[isize], item: usize) -> PyResult<Option<(i128, i128)>> {
     if shape.contains(&0) {
-        return None;
+        return Ok(None);
     }
-    let (mut lo, mut hi) = (start, start + item as i128);
+    let big = || PyValueError::new_err("a layout reaches outside the address space");
+    let (mut lo, mut hi) = (start, start.checked_add(item as i128).ok_or_else(big)?);
     for (&n, &s) in shape.iter().zip(strides) {
-        let reach = (n as i128 - 1) * s as i128;
+        let reach = (n as i128 - 1).checked_mul(s as i128).ok_or_else(big)?;
         if reach < 0 {
-            lo += reach;
+            lo = lo.checked_add(reach).ok_or_else(big)?;
         } else {
-            hi += reach;
+            hi = hi.checked_add(reach).ok_or_else(big)?;
         }
     }
-    Some((lo, hi))
+    Ok(Some((lo, hi)))
 }
 
 /// Whether two positions of the layout can share a byte. Sufficient, not necessary: walking
@@ -280,49 +301,60 @@ fn self_overlaps(shape: &[usize], strides: &[isize], item: usize) -> bool {
 /// Every region one call reads or writes, checked before any pointer is made.
 struct Regions {
     /// `(lo, hi, group)`: group 0 for reads, else the write it belongs to (all frames of one
-    /// rejection map share a group: they interleave, and each is written by the unit that owns
-    /// its pixel).
+    /// rejection map share a group: they may interleave; `check_map` checks them).
     all: Vec<(i128, i128, usize)>,
 }
 
 impl Regions {
-    /// A layout of `src` from byte `off`: its address and extent, after checking it stays
-    /// inside the array (and that the array is writeable, for a write).
+    /// A layout of `src` from byte `off` holding `dtype`: its address and extent, after checking
+    /// that it stays inside the array, that the array holds that dtype, and that it is
+    /// writeable, for a write.
     fn add(
         &mut self,
         src: &Span,
         off: isize,
         shape: &[usize],
         strides: &[isize],
-        item: usize,
+        dtype: DType,
         group: usize,
     ) -> PyResult<(usize, Option<(i128, i128)>)> {
         if shape.len() != strides.len() {
             return Err(PyValueError::new_err("strides do not match the shape"));
         }
+        if src.kind != kind_of(dtype) || src.item != dtype.size() {
+            return Err(PyTypeError::new_err(format!("an array does not hold {}", dtype.name())));
+        }
         if group > 0 && !src.writeable {
             return Err(PyValueError::new_err("output arrays must be writeable"));
         }
         let start = src.base as i128 + off as i128;
-        let ext = extent(start, shape, strides, item);
-        if let Some((lo, hi)) = ext {
-            if lo < src.lo || hi > src.hi {
-                return Err(PyValueError::new_err("a frame or output reaches outside its array"));
-            }
-            self.all.push((lo, hi, group));
+        let ext = extent(start, shape, strides, dtype.size())?;
+        // an empty layout reads nothing, but its address must still be inside the array
+        let (lo, hi) = ext.unwrap_or((start, start));
+        if lo < src.lo || hi > src.hi {
+            return Err(PyValueError::new_err("a frame or output reaches outside its array"));
+        }
+        if let Some(e) = ext {
+            self.all.push((e.0, e.1, group));
         }
         Ok((src.base.wrapping_add_signed(off), ext))
     }
 
-    /// Fails if a write overlaps a read or another write.
+    /// Fails if a write overlaps a read or a write of another group. Each group's regions are
+    /// merged into their union; the unions of different groups must then be apart, which in
+    /// sorted order is a check of neighbours. O(n log n).
     fn check(mut self) -> PyResult<()> {
-        self.all.sort_unstable_by_key(|r| r.0);
-        for (i, a) in self.all.iter().enumerate() {
-            for b in self.all[i + 1..].iter().take_while(|b| b.0 < a.1) {
-                if (a.2 > 0 || b.2 > 0) && a.2 != b.2 {
-                    return Err(PyValueError::new_err("an output shares memory with the input or another output"));
-                }
+        self.all.sort_unstable_by_key(|r| (r.2, r.0));
+        let mut unions: Vec<(i128, i128, usize)> = Vec::with_capacity(self.all.len());
+        for r in self.all {
+            match unions.last_mut() {
+                Some(u) if u.2 == r.2 && r.0 < u.1 => u.1 = u.1.max(r.1),
+                _ => unions.push(r),
             }
+        }
+        unions.sort_unstable_by_key(|r| r.0);
+        if unions.windows(2).any(|w| w[1].0 < w[0].1) {
+            return Err(PyValueError::new_err("an output shares memory with the input or another output"));
         }
         Ok(())
     }
@@ -354,14 +386,21 @@ enum Refs {
 
 impl Refs {
     /// From Python's `frame_src` (an int, every frame in that array, or a list of ints) and
-    /// `frame_off` (a `range` or a list of ints). An int with a `range` is read in O(1), however
-    /// deep the stack.
+    /// `frame_off` (a `range` or a list of ints). An int with a `range` is read in O(1). Between
+    /// 1 and `MAX_FRAMES` frames, checked before anything is collected.
     fn parse(src: &Bound<'_, PyAny>, off: &Bound<'_, PyAny>) -> PyResult<Refs> {
+        let n = off.len()?;
+        if n == 0 || n > rankwise::MAX_FRAMES {
+            return Err(PyValueError::new_err(format!("1 to {} frames, got {n}", rankwise::MAX_FRAMES)));
+        }
         if let (Ok(r), Ok(i)) = (off.cast::<PyRange>(), src.extract::<usize>()) {
-            return Ok(Refs::Uniform { src: i, start: r.start()?, step: r.step()?, n: off.len()? });
+            return Ok(Refs::Uniform { src: i, start: r.start()?, step: r.step()?, n });
         }
         let offs: Vec<isize> = match off.cast::<PyRange>() {
-            Ok(r) => (0..off.len()?).map(|k| r.start().map(|a| a + k as isize * r.step().unwrap_or(0))).collect::<PyResult<_>>()?,
+            Ok(r) => {
+                let (a, s) = (r.start()?, r.step()?);
+                (0..n).map(|k| a + k as isize * s).collect()
+            }
             Err(_) => off.extract()?,
         };
         let srcs: Vec<usize> = match src.extract::<usize>() {
@@ -389,7 +428,7 @@ impl Refs {
         spans: &[Span],
         shape: &[usize],
         strides: &[isize],
-        item: usize,
+        dtype: DType,
         group: usize,
     ) -> PyResult<Vec<usize>> {
         match *self {
@@ -397,14 +436,38 @@ impl Refs {
                 let (mut sh, mut st) = (shape.to_vec(), strides.to_vec());
                 sh.push(n);
                 st.push(step);
-                let (a0, _) = reg.add(pick(spans, src)?, start, &sh, &st, item, group)?;
+                let (a0, _) = reg.add(pick(spans, src)?, start, &sh, &st, dtype, group)?;
                 Ok((0..n).map(|k| a0.wrapping_add_signed(k as isize * step)).collect())
             }
             Refs::List(ref v) => {
-                v.iter().map(|&(i, off)| Ok(reg.add(pick(spans, i)?, off, shape, strides, item, group)?.0)).collect()
+                v.iter().map(|&(i, off)| Ok(reg.add(pick(spans, i)?, off, shape, strides, dtype, group)?.0)).collect()
             }
         }
     }
+}
+
+/// Whether rejection-map frames at `addrs` (each laid out as `shape`/`strides`) never share a
+/// byte. Frames at a uniform step, in any order (a strided map, or a list of views of one),
+/// are one layout with one more dimension; otherwise their extents must be apart.
+fn map_frames_disjoint(addrs: &[usize], shape: &[usize], strides: &[isize], item: usize) -> PyResult<bool> {
+    let mut sorted = addrs.to_vec();
+    sorted.sort_unstable();
+    if sorted.len() < 2 {
+        return Ok(true);
+    }
+    let step = sorted[1] as i128 - sorted[0] as i128;
+    if sorted.windows(2).all(|w| w[1] as i128 - w[0] as i128 == step) {
+        let (mut sh, mut st) = (shape.to_vec(), strides.to_vec());
+        sh.push(sorted.len());
+        st.push(isize::try_from(step).map_err(|_| PyValueError::new_err("rejection map too far apart"))?);
+        return Ok(!self_overlaps(&sh, &st, item));
+    }
+    let mut ext = Vec::with_capacity(sorted.len());
+    for &a in &sorted {
+        ext.extend(extent(a as i128, shape, strides, item)?);
+    }
+    ext.sort_unstable();
+    Ok(ext.windows(2).all(|w| w[0].1 <= w[1].0))
 }
 
 /// Run one reduction over frames `k`: element 0 at byte `frame_off[k]` of array
@@ -427,63 +490,61 @@ fn reduce(
     mask: Option<MaskSpec<'_>>,
     opts: &Bound<'_, PyDict>,
 ) -> PyResult<()> {
+    // Everything that can run the caller's Python code (`__index__`, `__len__`, dict lookups)
+    // happens first. From the first `span` on, nothing does until the kernels have finished,
+    // so the memory the checks saw is the memory the kernels touch.
     let op = parse_op(op)?;
     let opts = parse_opts(opts)?;
     let dt = dtype(in_dtype)?;
+    let frames = Refs::parse(frame_src, frame_off)?;
+    let out_dts: Vec<DType> = outs.iter().map(|o| dtype(&o.1)).collect::<PyResult<_>>()?;
+    let mask_parsed = match &mask {
+        Some((arrs, m_src, m_off, name, st)) => Some((arrs, Refs::parse(m_src, m_off)?, dtype(name)?, st)),
+        None => None,
+    };
+    // At least one array is written, and each written layout has distinct elements inside its
+    // array: that bounds the element count by real memory.
+    if outs.iter().all(|o| o.0.is_none()) && mask.is_none() {
+        return Err(PyValueError::new_err("no output"));
+    }
+
     let mut reg = Regions { all: vec![] };
-    let src_spans = spans(&src)?;
-    let faddr = Refs::parse(frame_src, frame_off)?.place(&mut reg, &src_spans, &shape, &strides, dt.size(), 0)?;
+    let faddr = frames.place(&mut reg, &spans(&src)?, &shape, &strides, dt, 0)?;
     let mut outs_raw: Vec<(usize, DType, Vec<isize>)> = Vec::with_capacity(outs.len());
-    for (j, (arr, name, st)) in outs.iter().enumerate() {
-        let d = dtype(name)?;
+    for (j, ((arr, _, st), &d)) in outs.iter().zip(&out_dts).enumerate() {
         let addr = match arr {
             None => 0,
             Some(a) => {
                 if self_overlaps(&shape, st, d.size()) {
                     return Err(PyValueError::new_err("an output overlaps itself"));
                 }
-                reg.add(&span(a)?, 0, &shape, st, d.size(), 1 + j)?.0
+                reg.add(&span(a)?, 0, &shape, st, d, 1 + j)?.0
             }
         };
         outs_raw.push((addr, d, st.clone()));
     }
-    let mask_raw: Option<(Vec<usize>, DType, Vec<isize>)> = match &mask {
-        Some((arrs, m_src, m_off, name, st)) => {
-            let refs = Refs::parse(m_src, m_off)?;
+    let mask_raw: Option<(Vec<usize>, DType, Vec<isize>)> = match mask_parsed {
+        Some((arrs, refs, d, st)) => {
             if refs.len() != faddr.len() {
                 return Err(PyValueError::new_err("the rejection map needs one frame per input frame"));
             }
-            let d = dtype(name)?;
+            if !matches!(d, DType::Bool | DType::U8) {
+                return Err(PyTypeError::new_err("the rejection map holds bool or uint8"));
+            }
             if self_overlaps(&shape, st, d.size()) {
                 return Err(PyValueError::new_err("a rejection-map frame overlaps itself"));
             }
-            // all frames of the map are one write group: `Regions` does not compare them with
-            // each other, so check here that no two share a byte
-            let disjoint = match &refs {
-                Refs::Uniform { step, n, .. } => {
-                    let (mut sh, mut s2) = (shape.clone(), st.clone());
-                    sh.push(*n);
-                    s2.push(*step);
-                    !self_overlaps(&sh, &s2, d.size())
-                }
-                Refs::List(_) => true, // compared by extent below
-            };
-            let ms = spans(arrs)?;
-            let group = 1 + outs.len();
-            let mut sub = Regions { all: vec![] };
-            let addrs = refs.place(&mut sub, &ms, &shape, st, d.size(), group)?;
-            sub.all.sort_unstable();
-            if !disjoint || (matches!(refs, Refs::List(_)) && sub.all.windows(2).any(|w| w[0].1 > w[1].0)) {
+            let addrs = refs.place(&mut reg, &spans(arrs)?, &shape, st, d, 1 + outs.len())?;
+            // `Regions` compares the map with everything else, not its frames with each other
+            if !map_frames_disjoint(&addrs, &shape, st, d.size())? {
                 return Err(PyValueError::new_err("rejection-map frames overlap each other"));
             }
-            reg.all.extend(sub.all);
             Some((addrs, d, st.clone()))
         }
         None => None,
     };
     reg.check()?;
-    // Addresses cross `detach` as integers (raw pointers are not `Send`); every array stays
-    // referenced by this call's arguments until it returns.
+    // Addresses cross `detach` as integers (raw pointers are not `Send`).
     py.detach(move || {
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>;
         let fptrs: Vec<*const u8> = faddr.iter().map(|&a| ptr(a) as *const u8).collect();
@@ -492,12 +553,13 @@ fn reduce(
             outs_raw.iter().map(|(a, dtype, st)| RawOut { ptr: ptr(*a), dtype: *dtype, strides: st }).collect();
         let mptrs: Vec<*mut u8> = mask_raw.as_ref().map_or(vec![], |m| m.0.iter().map(|&a| ptr(a)).collect());
         let rm = mask_raw.as_ref().map(|m| RawMask { frames: &mptrs, dtype: m.1, strides: &m.2 });
-        // SAFETY: every frame layout lies inside an array this call holds (NumPy keeps its
-        // memory alive and initialized), and so does every output and rejection-map layout,
-        // in writeable arrays; no written region overlaps a read or another written region,
-        // and none overlaps itself (checked above). Concurrent mutation of these arrays by
-        // other Python threads while the GIL is released is the caller's race, as with
-        // NumPy's own GIL-free loops.
+        // SAFETY: every frame layout lies inside an array of the input dtype that this call
+        // references, and every output and rejection-map layout inside a writeable array of its
+        // dtype; no written region overlaps a read, another written region or itself (checked
+        // above, with no Python code run since the arrays were read). NumPy keeps a referenced
+        // array's memory alive and initialized, except when another thread, while the GIL is
+        // released, frees it (`resize(refcheck=False)`, `__setstate__`) or writes it: that
+        // breaks NumPy's own GIL-free loops (`np.sort`) the same way, and is the caller's race.
         unsafe { reduce_raw(&stack, &op, &raw_outs, rm.as_ref(), &opts) }
     })
     .map_err(err)
@@ -550,18 +612,12 @@ fn describe(
 ) -> PyResult<String> {
     let op = parse_op(op)?;
     let opts = parse_opts(opts)?;
-    let src_spans = spans(&src)?;
+    let dt = dtype(in_dtype)?;
+    let frames = Refs::parse(frame_src, frame_off)?;
     // checked like `reduce`'s, though only the addresses' alignment and cache-set bits matter
-    let addrs = Refs::parse(frame_src, frame_off)?.place(
-        &mut Regions { all: vec![] },
-        &src_spans,
-        &shape,
-        &strides,
-        dtype(in_dtype)?.size(),
-        0,
-    )?;
+    let addrs = frames.place(&mut Regions { all: vec![] }, &spans(&src)?, &shape, &strides, dt, 0)?;
     let fptrs: Vec<*const u8> = addrs.iter().map(|&a| core::ptr::without_provenance::<u8>(a)).collect();
-    let stack = RawStack { dtype: dtype(in_dtype)?, frames: &fptrs, shape: &shape, strides: &strides };
+    let stack = RawStack { dtype: dt, frames: &fptrs, shape: &shape, strides: &strides };
     rankwise::describe(&stack, &op, &opts).map_err(err)
 }
 

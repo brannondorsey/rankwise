@@ -72,7 +72,7 @@ First release of the production library, rebuilt from the `lanestat-proto` proto
   addresses: it reads each array's memory from NumPy's own `ndarray.__array_struct__` and
   checks every frame, output and rejection-map layout against it (in bounds, outputs
   writeable, no write overlapping a read, another write or itself) before any kernel runs.
-* **Verification.** 1,178-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
+* **Verification.** 1,207-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
   astropy 8.0.2 on every ISA; exhaustive 0-1 principle tests; black-box checks against
   Siril 1.2.1; real-data checks on CCD calibration frames against astropy, ccdproc and Siril,
   real Landsat scenes and real NOAA GEFS forecasts.

@@ -108,3 +108,52 @@ def test_uniform_frames_as_a_range():
     for off in (range(0, 4 * 32, 32), range(32, 4 * 32, 32), range(64, -32, -32 * 4 // 3)):
         with pytest.raises(ValueError, match="outside"):
             _rw.reduce(MEDIAN, *args(off))
+
+
+def test_layouts_that_overflow_the_address_arithmetic():
+    """Two dimensions whose reaches add past 2**127 must not wrap back inside the array."""
+    a, S = np.zeros(64, np.float32), 3 << 61
+    with pytest.raises(ValueError):
+        _rw.reduce(MEDIAN, "float32", [a], 0, range(0, 12, 4), [(1 << 64) - 1, (1 << 64) - 7], [S, S],
+                   [(np.empty(8, np.float32), "float32", [0, 0])], None, OPTS)
+
+
+@pytest.mark.parametrize("dtype", [object, "U4", np.dtype(">f8"), np.float32])
+def test_outputs_must_hold_the_declared_numbers(dtype):
+    a = np.arange(24, dtype=np.float64).reshape(3, 8)
+    o = np.empty(8, dtype)
+    with pytest.raises(TypeError):
+        _rw.reduce(MEDIAN, "float64", [a], 0, range(0, 192, 64), [8], [8], [(o, "float64", [8])], None, OPTS)
+
+
+def test_inputs_must_hold_the_declared_numbers():
+    out = np.empty(8, np.float32)
+    for a in (np.zeros((3, 8), np.float64), np.zeros((3, 8), np.dtype(">f4")), np.empty((3, 8), object)):
+        with pytest.raises(TypeError):
+            _rw.reduce(MEDIAN, "float32", [a], 0, range(0, 3 * a.strides[0], a.strides[0]), [8], [a.strides[1]],
+                       [(out, "float32", [4])], None, OPTS)
+
+
+@pytest.mark.parametrize("off", [range(0, 1 << 40), range(0, 0), list(range(_rw.MAX_FRAMES + 1))])
+def test_frame_counts_are_bounded_before_anything_is_collected(off):
+    with pytest.raises(ValueError):
+        _rw.reduce(MEDIAN, "float32", [stack()], 0, off, [0], [4], [(np.empty(0, np.float32), "float32", [4])], None, OPTS)
+
+
+def test_a_call_must_write_something():
+    with pytest.raises(ValueError, match="no output"):
+        _rw.reduce(MEDIAN, "float32", [stack()], 0, range(0, 96, 32), [8], [4], [(None, "float32", [4])], None, OPTS)
+
+
+def test_mask_as_a_list_of_interleaved_views():
+    import rankwise as rw
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=(31, 16, 16)).astype(np.float32)
+    x[3, 2, 2] = 50
+    frames = [x[k] for k in range(31)]
+    m = np.zeros((16, 31, 16), bool)
+    views = [m[:, k] for k in range(31)]
+    plain = np.zeros((31, 16, 16), bool)
+    np.testing.assert_array_equal(rw.clip_combine(frames, mask=views), rw.clip_combine(x, mask=plain))
+    np.testing.assert_array_equal(np.moveaxis(m, 1, 0), plain)
+    assert plain[3, 2, 2]
