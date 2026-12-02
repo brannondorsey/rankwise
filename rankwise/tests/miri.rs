@@ -18,7 +18,7 @@ fn value(k: usize, p: usize) -> f64 {
 fn median_at(n: usize, p: usize, value: impl Fn(usize, usize) -> f64) -> f64 {
     let mut v: Vec<f64> = (0..n).map(|k| value(k, p)).collect();
     v.sort_by(f64::total_cmp);
-    if n % 2 == 1 {
+    if !n.is_multiple_of(2) {
         v[n / 2]
     } else {
         (v[n / 2 - 1] + v[n / 2]) / 2.0
@@ -207,7 +207,7 @@ fn gathers_and_ties() {
     let (n, npix) = (6usize, 19usize);
     let raw = |k: usize, p: usize| {
         let k = if k == 5 { 2 } else { k };
-        if (k + p) % 4 == 0 {
+        if (k + p).is_multiple_of(4) {
             f32::NAN
         } else {
             value(k, p) as f32
