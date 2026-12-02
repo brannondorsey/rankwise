@@ -20,8 +20,9 @@ pub extern "C" fn rw_alloc(bytes: usize) -> *mut u8 {
 /// Free memory from [`rw_alloc`] (`bytes` as allocated).
 #[no_mangle]
 pub unsafe extern "C" fn rw_free(ptr: *mut u8, bytes: usize) {
-    if !ptr.is_null() && bytes > 0 {
-        dealloc(ptr, Layout::from_size_align_unchecked(bytes, 16));
+    match Layout::from_size_align(bytes, 16) {
+        Ok(l) if !ptr.is_null() && bytes > 0 => dealloc(ptr, l),
+        _ => {}
     }
 }
 

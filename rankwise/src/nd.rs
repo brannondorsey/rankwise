@@ -88,7 +88,7 @@ where
         let es = core::mem::size_of::<T>() as isize;
         let st = self.strides();
         let base = self.as_ptr() as *const u8;
-        let frames: Vec<*const u8> = (0..shape[a]).map(|k| unsafe { base.offset(k as isize * st[a] * es) }).collect();
+        let frames: Vec<*const u8> = (0..shape[a]).map(|k| base.wrapping_offset(k as isize * st[a] * es)).collect();
         let strides: Vec<isize> = st.iter().enumerate().filter(|(i, _)| *i != a).map(|(_, &s)| s * es).collect();
         let os = core::mem::size_of::<O>() as isize;
         let ostrides: Vec<isize> = out.strides().iter().map(|&s| s * os).collect();

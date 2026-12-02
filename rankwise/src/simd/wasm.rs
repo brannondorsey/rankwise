@@ -9,15 +9,15 @@
 //! every host, and V8 lowers them to those instructions on x86-64. The IEEE `f32x4.min`
 //! orders -0 below +0 and lowers to a longer sequence.
 
-use super::{FVector, Mask, Vector};
+use super::{vector_type, FVector, Mask, Vector};
 use core::arch::wasm32::*;
 
 #[derive(Clone, Copy)]
-pub struct M32(pub v128);
+pub(crate) struct M32(v128);
 #[derive(Clone, Copy)]
-pub struct M64(pub v128);
+pub(crate) struct M64(v128);
 #[derive(Clone, Copy)]
-pub struct M16(pub v128);
+pub(crate) struct M16(v128);
 
 macro_rules! mask {
     ($m:ident, $bitmask:ident) => {
@@ -53,12 +53,11 @@ mask!(M32, i32x4_bitmask);
 mask!(M64, i64x2_bitmask);
 mask!(M16, i16x8_bitmask);
 
-#[derive(Clone, Copy)]
-pub struct F32x4(pub v128);
-#[derive(Clone, Copy)]
-pub struct F64x2(pub v128);
-#[derive(Clone, Copy)]
-pub struct U16x8(pub v128);
+// simd128 is compiled into the whole module (a module that uses it does not load on engines
+// without it), so any code here can run it: the token is `()`, and the intrinsics are safe.
+vector_type!(F32x4(v128, ()): [f32; 4]);
+vector_type!(F64x2(v128, ()): [f64; 2]);
+vector_type!(U16x8(v128, ()): [u16; 8]);
 
 /// Unrolled networks keep every frame in a local, which engines map to 16 (x86-64) or 32
 /// (arm64) vector registers and spill beyond. 16, 24 and 32 measured within a few percent of
@@ -69,83 +68,76 @@ macro_rules! fvec {
     ($v:ident, $m:ident, $e:ty, $l:expr, $splat:ident, $pmin:ident, $pmax:ident, $add:ident, $sub:ident,
      $mul:ident, $div:ident, $sqrt:ident, $abs:ident, $eq:ident, $ne:ident, $lt:ident, $gt:ident, $inf:expr) => {
         impl Vector for $v {
-            type E = $e;
             type M = $m;
-            const L: usize = $l;
+            type Token = ();
             const UNROLL: usize = UNROLL;
             #[inline(always)]
-            unsafe fn splat(x: $e) -> Self {
-                $v($splat(x))
+            fn token(self) {}
+            #[inline(always)]
+            fn splat(_: (), x: $e) -> Self {
+                $v($splat(x), ())
             }
             #[inline(always)]
-            unsafe fn load(p: *const $e) -> Self {
-                $v(v128_load(p as *const v128))
+            fn min(self, o: Self) -> Self {
+                $v($pmin(o.0, self.0), ())
             }
             #[inline(always)]
-            unsafe fn store(self, p: *mut $e) {
-                v128_store(p as *mut v128, self.0)
+            fn max(self, o: Self) -> Self {
+                $v($pmax(o.0, self.0), ())
             }
             #[inline(always)]
-            unsafe fn min(self, o: Self) -> Self {
-                $v($pmin(o.0, self.0))
+            fn add(self, o: Self) -> Self {
+                $v($add(self.0, o.0), ())
             }
             #[inline(always)]
-            unsafe fn max(self, o: Self) -> Self {
-                $v($pmax(o.0, self.0))
+            fn sub(self, o: Self) -> Self {
+                $v($sub(self.0, o.0), ())
             }
             #[inline(always)]
-            unsafe fn add(self, o: Self) -> Self {
-                $v($add(self.0, o.0))
+            fn mul(self, o: Self) -> Self {
+                $v($mul(self.0, o.0), ())
             }
             #[inline(always)]
-            unsafe fn sub(self, o: Self) -> Self {
-                $v($sub(self.0, o.0))
-            }
-            #[inline(always)]
-            unsafe fn mul(self, o: Self) -> Self {
-                $v($mul(self.0, o.0))
-            }
-            #[inline(always)]
-            unsafe fn eq(self, o: Self) -> $m {
+            fn eq(self, o: Self) -> $m {
                 $m($eq(self.0, o.0))
             }
             #[inline(always)]
-            unsafe fn lt(self, o: Self) -> $m {
+            fn lt(self, o: Self) -> $m {
                 $m($lt(self.0, o.0))
             }
             #[inline(always)]
-            unsafe fn gt(self, o: Self) -> $m {
+            fn gt(self, o: Self) -> $m {
                 $m($gt(self.0, o.0))
             }
             #[inline(always)]
-            unsafe fn select(m: $m, a: Self, b: Self) -> Self {
-                $v(v128_bitselect(a.0, b.0, m.0))
+            fn select(m: $m, a: Self, b: Self) -> Self {
+                $v(v128_bitselect(a.0, b.0, m.0), ())
             }
             #[inline(always)]
-            unsafe fn nan_mask(self) -> $m {
+            fn nan_mask(self) -> $m {
                 $m($ne(self.0, self.0))
             }
             #[inline(always)]
-            unsafe fn nonfinite_mask(self) -> $m {
+            fn nonfinite_mask(self) -> $m {
                 $m(v128_not($lt($abs(self.0), $splat($inf))))
             }
             #[inline(always)]
-            unsafe fn mask_none() -> $m {
+            fn mask_none(_: ()) -> $m {
                 $m(i64x2_splat(0))
             }
         }
         impl FVector for $v {
             #[inline(always)]
-            unsafe fn div(self, o: Self) -> Self {
-                $v($div(self.0, o.0))
+            fn div(self, o: Self) -> Self {
+                $v($div(self.0, o.0), ())
             }
             #[inline(always)]
-            unsafe fn sqrt(self) -> Self {
-                $v($sqrt(self.0))
+            fn sqrt(self) -> Self {
+                $v($sqrt(self.0), ())
             }
             #[inline(always)]
-            unsafe fn abs(self) -> Self {
-                $v($abs(self.0))
+            fn abs(self) -> Self {
+                $v($abs(self.0), ())
             }
         }
     };
@@ -193,68 +185,61 @@ fvec!(
 );
 
 impl Vector for U16x8 {
-    type E = u16;
     type M = M16;
-    const L: usize = 8;
+    type Token = ();
     const UNROLL: usize = UNROLL;
     #[inline(always)]
-    unsafe fn splat(x: u16) -> Self {
-        U16x8(u16x8_splat(x))
+    fn token(self) {}
+    #[inline(always)]
+    fn splat(_: (), x: u16) -> Self {
+        U16x8(u16x8_splat(x), ())
     }
     #[inline(always)]
-    unsafe fn load(p: *const u16) -> Self {
-        U16x8(v128_load(p as *const v128))
+    fn min(self, o: Self) -> Self {
+        U16x8(u16x8_min(self.0, o.0), ())
     }
     #[inline(always)]
-    unsafe fn store(self, p: *mut u16) {
-        v128_store(p as *mut v128, self.0)
+    fn max(self, o: Self) -> Self {
+        U16x8(u16x8_max(self.0, o.0), ())
     }
     #[inline(always)]
-    unsafe fn min(self, o: Self) -> Self {
-        U16x8(u16x8_min(self.0, o.0))
+    fn add(self, o: Self) -> Self {
+        U16x8(i16x8_add(self.0, o.0), ())
     }
     #[inline(always)]
-    unsafe fn max(self, o: Self) -> Self {
-        U16x8(u16x8_max(self.0, o.0))
+    fn sub(self, o: Self) -> Self {
+        U16x8(i16x8_sub(self.0, o.0), ())
     }
     #[inline(always)]
-    unsafe fn add(self, o: Self) -> Self {
-        U16x8(i16x8_add(self.0, o.0))
+    fn mul(self, o: Self) -> Self {
+        U16x8(i16x8_mul(self.0, o.0), ())
     }
     #[inline(always)]
-    unsafe fn sub(self, o: Self) -> Self {
-        U16x8(i16x8_sub(self.0, o.0))
-    }
-    #[inline(always)]
-    unsafe fn mul(self, o: Self) -> Self {
-        U16x8(i16x8_mul(self.0, o.0))
-    }
-    #[inline(always)]
-    unsafe fn eq(self, o: Self) -> M16 {
+    fn eq(self, o: Self) -> M16 {
         M16(i16x8_eq(self.0, o.0))
     }
     #[inline(always)]
-    unsafe fn lt(self, o: Self) -> M16 {
+    fn lt(self, o: Self) -> M16 {
         M16(u16x8_lt(self.0, o.0))
     }
     #[inline(always)]
-    unsafe fn gt(self, o: Self) -> M16 {
+    fn gt(self, o: Self) -> M16 {
         M16(u16x8_gt(self.0, o.0))
     }
     #[inline(always)]
-    unsafe fn select(m: M16, a: Self, b: Self) -> Self {
-        U16x8(v128_bitselect(a.0, b.0, m.0))
+    fn select(m: M16, a: Self, b: Self) -> Self {
+        U16x8(v128_bitselect(a.0, b.0, m.0), ())
     }
     #[inline(always)]
-    unsafe fn nan_mask(self) -> M16 {
+    fn nan_mask(self) -> M16 {
         M16(i64x2_splat(0))
     }
     #[inline(always)]
-    unsafe fn nonfinite_mask(self) -> M16 {
+    fn nonfinite_mask(self) -> M16 {
         M16(i64x2_splat(0))
     }
     #[inline(always)]
-    unsafe fn mask_none() -> M16 {
+    fn mask_none(_: ()) -> M16 {
         M16(i64x2_splat(0))
     }
 }
