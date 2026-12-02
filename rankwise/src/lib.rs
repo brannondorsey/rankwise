@@ -32,6 +32,8 @@
 
 mod arch;
 mod clip;
+#[cfg(debug_assertions)]
+mod contract;
 mod engine;
 mod error;
 mod frames;
