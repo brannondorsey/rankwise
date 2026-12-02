@@ -27,16 +27,17 @@ pub(crate) struct Trusted<'a> {
 }
 
 impl<'a> Trusted<'a> {
-    /// Panics if the counts of frames, outputs or rejection-map frames differ from `job`'s.
+    /// Panics if the frame or output count differs from `job`'s, or a rejection map does not
+    /// have one frame per input frame.
     ///
     /// # Safety
     /// `job` must be planned from these same `stack`, `outs` and `mask` (its collapsed layout,
     /// `job.space`, is what the views walk). For `'a`: every frame address in `stack` must be
     /// valid for reads of every element that layout reaches, initialized, and not written by
     /// anyone; every non-null output and every rejection-map frame must be valid for writes of
-    /// every element its layout reaches, overlapping no input, other output or itself (no two
-    /// positions of its layout share an element), and not otherwise accessed (no other
-    /// `Trusted` of it is in use).
+    /// every element its layout reaches, overlapping no input, no other output or
+    /// rejection-map frame, and not itself (no two positions of its layout share an element),
+    /// and not otherwise accessed (no other `Trusted` of it is in use).
     pub unsafe fn new(job: &'a Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) -> Self {
         let mask = mask.map_or(vec![], |m| m.frames.to_vec());
         assert!(
@@ -78,9 +79,18 @@ pub(crate) struct Units<'a> {
 // unit out once (an atomic counter). Views are made on the thread that takes the unit and stay
 // there (raw pointers: not `Send`); they read frames nobody writes and write only their own
 // unit's pixels, which no other unit's views touch (`Trusted::units` checks the units are
-// disjoint; `Trusted::new` that outputs overlap nothing). So threads sharing a `Units` never
-// race. (Raw pointers make it `!Sync` by default; this is the one place that is undone.)
+// disjoint; `Trusted::new`'s contract, that written memory overlaps nothing else). So threads
+// sharing a `Units` never race. (Raw pointers make it `!Sync` by default; this is the one
+// place that is undone.)
 unsafe impl Sync for Units<'_> {}
+// The impl above vouches for the pointers only: everything else a `Units` holds must be `Sync`
+// on its own, which this checks at compile time (a `Cell` added to `Job` would fail here).
+const _: () = {
+    const fn sync<T: Sync>() {}
+    sync::<Job>();
+    sync::<Unit>();
+    sync::<AtomicUsize>();
+};
 
 impl<'a> Units<'a> {
     pub fn job(&self) -> &'a Job {
@@ -307,7 +317,7 @@ impl<'a, E: Element> Frames<'a, E> {
 
     /// Address of row 0 (for alignment decisions).
     pub fn addr0(&self) -> usize {
-        self.ptrs.first().map_or(0, |p| p.as_ptr() as usize)
+        self.ptrs.first().map_or(0, |p| p.as_ptr().addr())
     }
 }
 
