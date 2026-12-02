@@ -48,26 +48,34 @@ jobs:
           RUST_MIN_STACK: "268435456"
 
   miri:
-    name: Miri (portable path)
+    name: Miri
     runs-on: ubuntu-latest
+    env:
+      # Miri hides the host environment: forward the ISA choice. Permissive provenance until
+      # the engine keeps caller addresses as pointers (strict then).
+      MIRIFLAGS: -Zmiri-permissive-provenance -Zmiri-env-forward=RANKWISE_ISA
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
       - run: cargo miri setup
-      # Miri checks every read and write for bounds, alignment, provenance and data races. It
-      # runs the portable ISA (it has no AVX); rankwise/tests/miri.rs covers each way the engine
-      # touches caller memory, and the C ABI tests cover its overlap checks.
-      - name: Core (unit tests and tests/miri.rs)
+      # Miri checks every read and write for bounds, alignment and provenance and detects data
+      # races. rankwise/tests/miri.rs covers each way the engine touches caller memory; the C ABI
+      # tests cover its overlap checks.
+      - name: Core, portable ISA (unit tests and tests/miri.rs)
         run: cargo miri test -p rankwise --lib --test miri
         env:
-          # The job still keeps addresses as integers; strict provenance once they are pointers.
-          MIRIFLAGS: -Zmiri-permissive-provenance
+          RANKWISE_ISA: scalar
+      - name: Core, AVX2 (the hardware rank gathers are `unsafe`)
+        run: cargo miri test -p rankwise --test miri
+        env:
+          RANKWISE_ISA: avx2
+          RUSTFLAGS: -C target-feature=+avx2
       - name: C ABI
         run: cargo miri test -p rankwise-capi
         env:
-          MIRIFLAGS: -Zmiri-permissive-provenance
+          RANKWISE_ISA: scalar
 
   msrv:
     name: MSRV (1.89)
