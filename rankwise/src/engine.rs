@@ -481,8 +481,11 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
     let gw = if skew { SKEW_GROUP } else { n.max(1) };
     let ng = n.div_ceil(gw).max(1);
     let rr = ((ng - 1) * line + 1).next_power_of_two();
-    let sstride = np.max(n + 1);
-    let mut ring: Vec<S> = if skew { vec![zero; rr * sstride] } else { vec![] };
+    // Slots are `n + 1` apart (not a power of two, so they spread over cache sets); each is
+    // sliced `np` long and may overlap the next slot's first vectors, which the network never
+    // touches (wires past `n`).
+    let sstride = n + 1;
+    let mut ring: Vec<S> = if skew { vec![zero; (rr - 1) * sstride + np.max(sstride)] } else { vec![] };
     let mut rmask: Vec<S::M> = vec![S::mask_none(t); if skew { rr } else { 0 }];
 
     let mut t0 = u.p0;

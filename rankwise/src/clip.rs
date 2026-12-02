@@ -766,7 +766,7 @@ fn load_raw_group<S: Vector, C: FVector<Token = S::Token>>(v: S, g: usize, job: 
 /// Reject, combine and write one block, in compute vectors `C`, one per group of `C::L`
 /// lanes. `C` is a [`crate::simd::pair::Pair`] when the statistics are wider than the data
 /// (see `arch::ClipCompute`), so the two halves' iteration chains overlap. `scratch` holds
-/// `4 * n + 2` vectors.
+/// `3 * n + 2 + net_len(n)` vectors.
 #[cfg_attr(not(target_family = "wasm"), inline(always))]
 #[cfg_attr(target_family = "wasm", inline(never))]
 pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
