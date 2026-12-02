@@ -434,8 +434,10 @@ pub(crate) fn execute(job: Trusted<'_>) -> Result<()> {
 /// For the duration of the call: every frame pointer must be valid for reads of initialized
 /// elements over `shape`/`strides`, which nothing writes; every non-null output (and every
 /// rejection-map frame) must be valid for writes over its strides; and outputs must not
-/// overlap inputs, each other or themselves. Debug builds check the overlap part (calls up to
-/// 2^22 elements) and panic before touching memory if it does not hold.
+/// overlap inputs, each other or themselves. Debug builds check the overlap part and panic
+/// before touching memory if it does not hold: exactly for contiguous layouts and any layouts
+/// whose extents are apart, at any size; element by element otherwise, for calls of up to 2^20
+/// elements read and written.
 pub unsafe fn reduce_raw(
     stack: &RawStack,
     op: &Op,
