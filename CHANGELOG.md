@@ -73,6 +73,11 @@ First release of the production library, rebuilt from the `lanestat-proto` proto
   astropy 8.0.2 on every ISA; exhaustive 0-1 principle tests; black-box checks against
   Siril 1.2.1; real-data checks on CCD calibration frames against astropy, ccdproc and Siril,
   real Landsat scenes and real NOAA GEFS forecasts.
+  Miri runs in CI on the portable ISA and on AVX2 (`rankwise/tests/miri.rs`): misaligned
+  frames and outputs, direct, skewed and staged reads, interleaved frames (forwards and
+  reversed), strided and reversed outputs and rejection maps, rank gathers, several rows on two
+  threads, each against an independent reference; Miri checks every access for bounds,
+  alignment and provenance and detects data races.
 
 Differences from the prototype: NaN-safe everywhere (no panics, no `unwrap` on NaN),
 quantiles exact at fractional ranks, sigma-clip bounds in float64, no thread pool built per
