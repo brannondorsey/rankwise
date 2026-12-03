@@ -80,10 +80,9 @@ pub(crate) struct Job {
     pub in_dtype: DType,
     /// dtype the network sorts (u16 data with normalization is widened to f32).
     pub sdt: DType,
-    pub frames: Vec<usize>,
+    /// Collapsed layout of the frames, outputs and rejection map. The addresses themselves
+    /// stay pointers and live in [`crate::rows::Trusted`], never in the job.
     pub space: Space,
-    pub outs: Vec<(usize, DType)>,
-    pub mask: Option<(Vec<usize>, DType)>,
     pub missing: Missing,
     /// uint16 `nodata` of input widened to a float sort dtype (normalization): staging turns
     /// it into NaN before `x * scale + offset` can make it look like data.

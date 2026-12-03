@@ -3,6 +3,7 @@
 //! the row views made from it check every index against the row length before touching memory.
 
 use crate::engine::{Job, Unit, MAXL};
+use crate::layout::{RawMask, RawOut, RawStack};
 use crate::simd::{lanes, Element, Vector};
 use crate::spec::DType;
 use core::any::TypeId;
@@ -10,24 +11,42 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// A job whose caller memory may be accessed: every frame, output and rejection-map address in
-/// it is valid as [`crate::reduce_raw`] requires, for `'a`.
+/// A job and the caller memory it may access: every frame, output and rejection-map address
+/// is valid as [`crate::reduce_raw`] requires, for `'a`. The addresses stay pointers (with
+/// their provenance) from the caller's [`RawStack`], [`RawOut`]s and [`RawMask`] to every read
+/// and write; no integer is ever turned back into a pointer.
 ///
 /// Neither `Copy`, `Send` nor `Sync`: views of its memory come only from [`Trusted::units`],
 /// which hands each of a set of disjoint units to one thread, so no two threads write the same
 /// element.
-pub(crate) struct Trusted<'a>(&'a Job, PhantomData<*const ()>);
+pub(crate) struct Trusted<'a> {
+    job: &'a Job,
+    frames: Vec<*const u8>,
+    outs: Vec<(*mut u8, DType)>,
+    mask: Vec<*mut u8>,
+}
 
 impl<'a> Trusted<'a> {
+    /// Panics if the frame or output count differs from `job`'s, or a rejection map does not
+    /// have one frame per input frame.
+    ///
     /// # Safety
-    /// For `'a`: every frame address in `job` must be valid for reads of every element its
-    /// collapsed layout (`job.space`) reaches, initialized, and not written by anyone; every
-    /// non-null output and every rejection-map frame must be valid for writes of every element
-    /// its layout reaches, overlapping no input, other output or itself (no two positions of
-    /// its layout share an element), and not otherwise accessed (no other `Trusted` of it is in
-    /// use).
-    pub unsafe fn new(job: &'a Job) -> Self {
-        Trusted(job, PhantomData)
+    /// `job` must be planned from these same `stack`, `outs` and `mask` (its collapsed layout,
+    /// `job.space`, is what the views walk). For `'a`: every frame address in `stack` must be
+    /// valid for reads of every element that layout reaches, initialized, and not written by
+    /// anyone; every non-null output and every rejection-map frame must be valid for writes of
+    /// every element its layout reaches, overlapping no input, no other output or
+    /// rejection-map frame, and not itself (no two positions of its layout share an element),
+    /// and not otherwise accessed (no other `Trusted` of it is in use).
+    pub unsafe fn new(job: &'a Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) -> Self {
+        let mask = mask.map_or(vec![], |m| m.frames.to_vec());
+        assert!(
+            stack.frames.len() == job.n
+                && outs.len() == job.space.out_ps.len()
+                && (mask.is_empty() || mask.len() == job.n),
+            "job planned from other arguments"
+        );
+        Trusted { job, frames: stack.frames.to_vec(), outs: outs.iter().map(|o| (o.ptr, o.dtype)).collect(), mask }
     }
 
     /// The work queue of units `us`, from which any number of threads take units and their
@@ -43,7 +62,7 @@ impl<'a> Trusted<'a> {
             v.sort_unstable();
             assert!(v.windows(2).all(|w| w[0].0 != w[1].0 || w[0].2 <= w[1].1), "overlapping units");
         }
-        Units { job: self.0, us, next: AtomicUsize::new(0) }
+        Units { mem: self, us, next: AtomicUsize::new(0) }
     }
 }
 
@@ -51,14 +70,31 @@ impl<'a> Trusted<'a> {
 /// disjoint and each one's views write only its own pixels (outputs overlap nothing:
 /// [`Trusted::new`]), so threads sharing the queue never write the same element.
 pub(crate) struct Units<'a> {
-    job: &'a Job,
+    mem: Trusted<'a>,
     us: Vec<Unit>,
     next: AtomicUsize,
 }
 
+// SAFETY: shared, a `Units` only reads its job, its addresses and its units, and hands each
+// unit out once (an atomic counter). Views are made on the thread that takes the unit and stay
+// there (raw pointers: not `Send`); they read frames nobody writes and write only their own
+// unit's pixels, which no other unit's views touch (`Trusted::units` checks the units are
+// disjoint; `Trusted::new`'s contract, that written memory overlaps nothing else). So threads
+// sharing a `Units` never race. (Raw pointers make it `!Sync` by default; this is the one
+// place that is undone.)
+unsafe impl Sync for Units<'_> {}
+// The impl above vouches for the pointers only: everything else a `Units` holds must be `Sync`
+// on its own, which this checks at compile time (a `Cell` added to `Job` would fail here).
+const _: () = {
+    const fn sync<T: Sync>() {}
+    sync::<Job>();
+    sync::<Unit>();
+    sync::<AtomicUsize>();
+};
+
 impl<'a> Units<'a> {
     pub fn job(&self) -> &'a Job {
-        self.job
+        self.mem.job
     }
 
     pub fn len(&self) -> usize {
@@ -68,33 +104,34 @@ impl<'a> Units<'a> {
     /// The next unit not yet handed out, with its views.
     pub fn take(&self) -> Option<(Unit, RowIo<'a>)> {
         let u = *self.us.get(self.next.fetch_add(1, Ordering::Relaxed))?;
-        Some((u, unit_io(self.job, u)))
+        Some((u, unit_io(&self.mem, u)))
     }
 }
 
 /// Views of unit `u`: its row of every frame (all of it, for reading) and pixels `u.p0..u.p1`
 /// of that row of every output and rejection-map frame (for writing).
-fn unit_io(job: &Job, u: Unit) -> RowIo<'_> {
+fn unit_io<'a>(mem: &Trusted<'a>, u: Unit) -> RowIo<'a> {
+    let job = mem.job;
     let len = job.space.npix;
     assert!(u.row < job.space.rows() && u.p0 <= u.p1 && u.p1 <= len, "unit out of range");
-    let mut out_off = vec![0isize; job.outs.len()];
+    let mut out_off = vec![0isize; mem.outs.len()];
     let (in_off, mask_off) = job.space.row_offsets(u.row, &mut out_off);
     let (lo, hi) = (u.p0, u.p1);
-    let at = |base: usize, off: isize| (base as isize).wrapping_add(off) as usize;
     RowIo {
         frames: InRows {
-            ptrs: job.frames.iter().map(|&f| at(f, in_off) as *const u8).collect(),
+            ptrs: mem.frames.iter().map(|&f| f.wrapping_offset(in_off)).collect(),
             ps: job.space.in_ps,
             len,
             dtype: job.in_dtype,
             _job: PhantomData,
         },
-        outs: job
+        outs: mem
             .outs
             .iter()
             .enumerate()
             .map(|(j, &(ptr, dtype))| OutRow {
-                ptr: if ptr == 0 { core::ptr::null_mut() } else { at(ptr, out_off[j]) as *mut u8 },
+                // null stays null: "not requested"
+                ptr: if ptr.is_null() { ptr } else { ptr.wrapping_offset(out_off[j]) },
                 dtype,
                 ps: job.space.out_ps[j],
                 lo,
@@ -102,27 +139,25 @@ fn unit_io(job: &Job, u: Unit) -> RowIo<'_> {
                 _job: PhantomData,
             })
             .collect(),
-        mask: match &job.mask {
-            Some((m, _)) => m
-                .iter()
-                .map(|&a| OutRow {
-                    ptr: at(a, mask_off) as *mut u8,
-                    dtype: DType::U8,
-                    ps: job.space.mask_ps,
-                    lo,
-                    span: hi - lo,
-                    _job: PhantomData,
-                })
-                .collect(),
-            None => vec![],
-        },
+        mask: mem
+            .mask
+            .iter()
+            .map(|&a| OutRow {
+                ptr: a.wrapping_offset(mask_off),
+                dtype: DType::U8,
+                ps: job.space.mask_ps,
+                lo,
+                span: hi - lo,
+                _job: PhantomData,
+            })
+            .collect(),
     }
 }
 
 impl core::ops::Deref for Trusted<'_> {
     type Target = Job;
     fn deref(&self) -> &Job {
-        self.0
+        self.job
     }
 }
 
@@ -182,10 +217,12 @@ impl<'a> InRows<'a> {
         let (src, ps) = (&self.ptrs, self.ps);
         macro_rules! go {
             ($t:ty) => {{
-                let fstep = if n > 1 { (src[1] as isize).wrapping_sub(src[0] as isize) } else { 0 };
+                let fstep = if n > 1 { (src[1].addr() as isize).wrapping_sub(src[0].addr() as isize) } else { 0 };
                 let uniform = n > 1
-                    && (0..n)
-                        .all(|k| src[k] as isize == (src[0] as isize).wrapping_add((k as isize).wrapping_mul(fstep)));
+                    && (0..n).all(|k| {
+                        src[k].addr() as isize
+                            == (src[0].addr() as isize).wrapping_add((k as isize).wrapping_mul(fstep))
+                    });
                 // Read pixel p of row `base` (`step` bytes apart) for every element of `dst`.
                 macro_rules! convert {
                     ($dst:expr, $base:expr, $step:expr) => {
@@ -209,10 +246,9 @@ impl<'a> InRows<'a> {
                     while p0 < cnt {
                         let pb = PB.min(cnt - p0);
                         for (k, row) in tile.chunks_exact_mut(ts).take(n).enumerate() {
-                            // frame k starts `k * fstep` bytes after frame 0 (`uniform`)
-                            let base = src[0]
-                                .wrapping_offset((t0 + p0) as isize * ps)
-                                .wrapping_offset((k as isize).wrapping_mul(fstep));
+                            // frame k's own pointer (`uniform` only decides the loop order), so
+                            // every read keeps the provenance of the frame it reads
+                            let base = src[k].wrapping_offset((t0 + p0) as isize * ps);
                             match <&mut [D; PB]>::try_from(&mut row[p0..p0 + pb]) {
                                 // a whole block: a fixed count, so the loop unrolls
                                 Ok(d) => convert!(d, base, ps),
@@ -281,7 +317,7 @@ impl<'a, E: Element> Frames<'a, E> {
 
     /// Address of row 0 (for alignment decisions).
     pub fn addr0(&self) -> usize {
-        self.ptrs.first().map_or(0, |p| p.as_ptr() as usize)
+        self.ptrs.first().map_or(0, |p| p.as_ptr().addr())
     }
 }
 
