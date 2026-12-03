@@ -51,12 +51,16 @@ _AxisError = getattr(np, "exceptions", np).AxisError  # np.exceptions is NumPy 1
 # --------------------------------------------------------------------------- plumbing
 
 class _Stack:
-    """A validated input: n frame addresses sharing one strided layout."""
+    """A validated input: n frames sharing one strided layout. `srcs` are the arrays holding
+    them; frame k's element 0 is byte `frame_off[k]` of `srcs[frame_src[k]]` (`frame_src` may
+    be one int for all frames, `frame_off` a range). The extension checks every frame against
+    its array before reading."""
 
-    __slots__ = ("keep", "dtype", "orig_dtype", "n", "frames", "shape", "strides", "axis", "ndim", "first_slice")
+    __slots__ = ("keep", "srcs", "dtype", "orig_dtype", "n", "frame_src", "frame_off", "shape", "strides", "axis",
+                 "ndim", "first_slice")
 
-    def describe_args(self):
-        return self.dtype, self.frames, list(self.shape), list(self.strides)
+    def frame_args(self):
+        return self.srcs, self.frame_src, self.frame_off
 
 
 def _native(arr: np.ndarray) -> np.ndarray:
@@ -100,7 +104,8 @@ def _prep(a, axis) -> _Stack:
         s.keep = frames
         s.dtype = _NATIVE[frames[0].dtype]
         s.n = len(frames)
-        s.frames = [f.__array_interface__["data"][0] for f in frames]
+        s.srcs = frames
+        s.frame_src, s.frame_off = list(range(len(frames))), [0] * len(frames)
         s.shape, s.strides = tuple(shape), tuple(frames[0].strides)
         s.axis, s.ndim = 0, len(shape) + 1
         s.first_slice = lambda: np.array([f.flat[0] if f.size else np.nan for f in frames])
@@ -129,9 +134,10 @@ def _prep(a, axis) -> _Stack:
     s.keep = arr
     s.dtype = _NATIVE[arr.dtype]
     s.n = arr.shape[axis]
-    base = arr.__array_interface__["data"][0]
     fs = arr.strides[axis]
-    s.frames = [base + k * fs for k in range(s.n)]
+    s.srcs = [arr]
+    s.frame_src = 0
+    s.frame_off = range(0, s.n * fs, fs) if fs else [0] * s.n
     s.shape = arr.shape[:axis] + arr.shape[axis + 1:]
     s.strides = arr.strides[:axis] + arr.strides[axis + 1:]
     s.axis, s.ndim = axis, arr.ndim
@@ -151,8 +157,8 @@ def _first_slice(arr, axis):
 
 def _out_entry(o: np.ndarray | None, rest_ndim: int):
     if o is None:
-        return (0, "uint16", [0] * rest_ndim)
-    return (o.__array_interface__["data"][0], _OUT_OK[o.dtype], list(o.strides))
+        return (None, "uint16", [0] * rest_ndim)
+    return (o, _OUT_OK[o.dtype], list(o.strides))
 
 
 def _opts(*, omit=False, nodata=None, threads=1, isa=None, scale=None, offset=None, weights=None, staging=None):
@@ -265,7 +271,7 @@ def _run(op, s: _Stack, outs, opts, mask=None):
     rest = len(s.shape)
     outs, back = _unalias(outs, s.keep)
     entries = [_out_entry(o, rest) for o in outs]
-    _rw.reduce(op, s.dtype, s.frames, list(s.shape), list(s.strides), entries, mask, opts)
+    _rw.reduce(op, s.dtype, *s.frame_args(), list(s.shape), list(s.strides), entries, mask, opts)
     for o, t in back:
         np.copyto(o, t)
 
@@ -716,7 +722,7 @@ def clip_combine(a, method="sigma", sigma=3.0, sigma_lower=None, sigma_upper=Non
             if any(f.strides != mframes[0].strides or f.dtype != mframes[0].dtype for f in mframes):
                 # every map frame is written with frame 0's dtype and strides
                 raise ValueError("mask frames must share one dtype and memory layout (e.g. all C-contiguous)")
-            mspec = ([f.__array_interface__["data"][0] for f in mframes], _OUT_OK[mframes[0].dtype],
+            mspec = (mframes, list(range(s.n)), [0] * s.n, _OUT_OK[mframes[0].dtype],
                      list(mframes[0].strides))
         else:
             if not isinstance(mask, np.ndarray) or mask.shape != np.shape(s.keep):
@@ -725,9 +731,8 @@ def clip_combine(a, method="sigma", sigma=3.0, sigma_lower=None, sigma_upper=Non
                 raise TypeError("mask must be bool or uint8")
             if not mask.flags.writeable:
                 raise ValueError("mask must be writeable")
-            base = mask.__array_interface__["data"][0]
             st = mask.strides[s.axis]
-            mspec = ([base + k * st for k in range(s.n)], _OUT_OK[mask.dtype],
+            mspec = ([mask], 0, range(0, s.n * st, st) if st else [0] * s.n, _OUT_OK[mask.dtype],
                      list(mask.strides[:s.axis] + mask.strides[s.axis + 1:]))
     rest = len(s.shape)
     if mask is not None:
@@ -737,7 +742,7 @@ def clip_combine(a, method="sigma", sigma=3.0, sigma_lower=None, sigma_upper=Non
             raise ValueError("mask must not share memory with the input or the outputs")
     (w0, w1, w2), back = _unalias([work, lo_arr, hi_arr], s.keep)
     entries = [_out_entry(w0, rest), _out_entry(w1, rest), _out_entry(w2, rest)]
-    _rw.reduce(op, s.dtype, s.frames, list(s.shape), list(s.strides), entries, mspec,
+    _rw.reduce(op, s.dtype, *s.frame_args(), list(s.shape), list(s.strides), entries, mspec,
                _opts(threads=threads, isa=isa, scale=scale, offset=offset, weights=weights))
     for o, t in back:
         np.copyto(o, t)
@@ -814,4 +819,4 @@ def describe(a, axis=None, op: str = "median", q=None, **kw) -> str:
         spec = {"kind": "clip", "method": "sigma"}
     else:
         spec = {"kind": op}
-    return _rw.describe(spec, s.dtype, s.frames, list(s.shape), list(s.strides), _opts(**kw))
+    return _rw.describe(spec, s.dtype, *s.frame_args(), list(s.shape), list(s.strides), _opts(**kw))

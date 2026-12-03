@@ -91,9 +91,12 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
     typed `Vec`s; comparator networks index slices (the generated networks take `&mut [V; N]`).
   * *Caller memory.* `reduce_raw` is the one place its contract enters (`rows::Trusted`);
     `rows.rs` turns it into row views whose reads and writes check the pixel range first. The
-    direct path borrows frames as slices, so misaligned frames are staged instead. `Trusted`
-    is neither `Copy`, `Send` nor `Sync`: threads take units and their views from
-    `rows::Units`, which checks that the units are disjoint and hands out each one once.
+    direct path borrows frames as slices, so misaligned frames are staged instead. The caller's
+    addresses stay pointers from `reduce_raw`'s arguments to every access (no integer is turned
+    back into a pointer, so Miri's strict-provenance mode applies). `Trusted` is neither
+    `Copy`, `Send` nor `Sync`: `Trusted::units` checks that the units are disjoint, and
+    threads take units and their views from the resulting `rows::Units`, which hands out each
+    one once and whose `unsafe impl Sync` is where that argument is written down.
 * The ISA is chosen per call: an explicit request, else `rankwise.set_isa()` /
   `rw_set_isa()`, else the `RANKWISE_ISA` environment variable (`scalar`, `avx2`, `avx512`,
   `neon`, `auto`), else the fastest the CPU supports (`is_x86_feature_detected!`). The test

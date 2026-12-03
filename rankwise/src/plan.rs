@@ -32,7 +32,7 @@ const SKEW_SHARE: usize = 8;
 fn set_share(frames: &[*const u8]) -> usize {
     let mut buckets = std::collections::HashMap::new();
     for &f in frames {
-        *buckets.entry(((f as usize) >> 6) & 0x7FF).or_insert(0usize) += 1;
+        *buckets.entry((f.addr() >> 6) & 0x7FF).or_insert(0usize) += 1;
     }
     buckets.values().copied().max().unwrap_or(0)
 }
@@ -308,7 +308,7 @@ pub(crate) fn plan(stack: &RawStack, op: &Op, outs: &[RawOut], mask: Option<&Raw
     let esz = in_dtype.size() as isize;
     // Direct reads borrow each row of each frame as a slice, which needs every row start
     // aligned for the dtype.
-    let aligned = stack.frames.iter().all(|&p| (p as usize).is_multiple_of(esz as usize))
+    let aligned = stack.frames.iter().all(|&p| p.addr().is_multiple_of(esz as usize))
         && space.outer_in.iter().all(|s| s % esz == 0);
     let need_stage = space.npix > 0 && (space.in_ps != esz || sdt != in_dtype || !aligned);
     let share = if n >= SKEW_SHARE { set_share(stack.frames) } else { 0 };
@@ -327,10 +327,7 @@ pub(crate) fn plan(stack: &RawStack, op: &Op, outs: &[RawOut], mask: Option<&Raw
         n,
         in_dtype,
         sdt,
-        frames: stack.frames.iter().map(|&p| p as usize).collect(),
         space,
-        outs: outs.iter().map(|o| (o.ptr as usize, o.dtype)).collect(),
-        mask: mask.map(|m| (m.frames.iter().map(|&p| p as usize).collect(), m.dtype)),
         missing,
         // widened uint16 (normalization) loses the marker in `missing`; staging keeps it
         stage_nodata: if in_dtype == DType::U16 && sdt != DType::U16 { opts.nodata.map(|v| v as u16) } else { None },
@@ -449,9 +446,9 @@ pub unsafe fn reduce_raw(
     // Debug builds check that no output overlaps the input, another output or itself.
     #[cfg(debug_assertions)]
     crate::contract::check(&job, stack, outs, mask);
-    // SAFETY: `plan` copies the addresses and layouts of `stack`, `outs` and `mask` into the
-    // job unchanged, and this function's contract is `Trusted::new`'s.
-    execute(unsafe { Trusted::new(&job) })
+    // SAFETY: `job` was planned from these same arguments, and this function's contract is
+    // `Trusted::new`'s.
+    execute(unsafe { Trusted::new(&job, stack, outs, mask) })
 }
 
 /// Describe how a call would run: ISA, lanes, network size and path.

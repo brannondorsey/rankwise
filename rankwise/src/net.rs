@@ -12,23 +12,71 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 include!(concat!(env!("OUT_DIR"), "/unrolled.rs"));
 
-/// A comparator list whose wire indices are all below `wires` (checked once, here), so the
-/// interpreter can run it without a bounds check per comparator.
+/// `W1`, `W2`, `W4`, ..., `W512`: wire types with exactly that many values (from `build.rs`).
+mod wires {
+    include!(concat!(env!("OUT_DIR"), "/wires.rs"));
+}
+use wires::*;
+
+const _: () = assert!(crate::MAX_FRAMES <= 512, "build.rs emits wire types up to 512");
+
+/// A comparator list whose wire indices are all below `wires` (checked once, here).
 #[derive(Debug)]
 pub struct Comparators {
-    wires: usize,
-    list: Vec<Comparator>,
+    list: Wired,
 }
 
 impl Comparators {
     pub fn new(wires: usize, list: Vec<Comparator>) -> Self {
         assert!(list.iter().all(|&(a, b)| (a as usize) < wires && (b as usize) < wires), "comparator out of range");
-        Comparators { wires, list }
+        Comparators { list: Wired::new(wires, &list) }
     }
     pub fn len(&self) -> usize {
         self.list.len()
     }
 }
+
+macro_rules! wired {
+    ($($w:ident $p:literal),*) => {
+        /// A comparator list over `W{P}`, the smallest wire type with at least `wires` values.
+        /// Indices are below `wires` (checked in `Comparators::new`), so they name the same
+        /// wires in any buffer of at least P elements, and the padding past `wires` is never
+        /// touched.
+        #[derive(Debug)]
+        enum Wired {
+            $($w(Vec<($w, $w)>)),*
+        }
+
+        impl Wired {
+            fn new(wires: usize, list: &[Comparator]) -> Wired {
+                $(if wires <= $p {
+                    return Wired::$w(list.iter().map(|&(a, b)| ($w::ALL[a as usize], $w::ALL[b as usize])).collect());
+                })*
+                unreachable!("{wires} wires: more than MAX_FRAMES")
+            }
+
+            fn len(&self) -> usize {
+                match self {
+                    $(Wired::$w(v) => v.len()),*
+                }
+            }
+
+            /// Run on the first P elements of `b` (`net_len(wires)`; panics if `b` is shorter).
+            #[inline(always)]
+            fn run<V: Vector>(&self, b: &mut [V]) {
+                match self {
+                    $(Wired::$w(v) => compare_all::<V, _, $p>(
+                        b.first_chunk_mut().expect("network buffer shorter than net_len"),
+                        v,
+                        |w| w as usize,
+                    )),*
+                }
+            }
+        }
+    };
+}
+
+wired!(W1 1, W2 2, W4 4, W8 8, W16 16, W32 32, W64 64, W128 128, W256 256, W512 512);
 
 #[derive(Debug, Clone)]
 pub enum NetPlan {
@@ -162,20 +210,27 @@ pub fn bitonic_plan(n: usize) -> NetPlan {
     }
 }
 
-/// Run `net` on `b[..net.wires]` (panics if `b` is shorter).
+/// Elements a buffer must hold for an interpreted `n`-wire network: `n` rounded up to a power
+/// of two, the size of its wire type (see `Wired`). The elements past `n` are never touched.
+pub fn net_len(n: usize) -> usize {
+    n.max(1).next_power_of_two()
+}
+
+/// Run `net` on `b`, which must hold at least `net_len` of its wires (panics otherwise).
 #[inline(always)]
 fn interp<V: Vector>(b: &mut [V], net: &Comparators) {
-    let b = &mut b[..net.wires];
-    for &(i, j) in &net.list {
-        let (i, j) = (i as usize, j as usize);
-        // SAFETY: `Comparators::new` checked i, j < wires, and `b` has exactly `wires` elements.
-        // (Checked indexing here cost the interpreted merge levels of deep stacks two
-        // compare-and-branches per comparator.)
-        unsafe {
-            let (x, y) = (*b.get_unchecked(i), *b.get_unchecked(j));
-            *b.get_unchecked_mut(i) = x.min(y);
-            *b.get_unchecked_mut(j) = x.max(y);
-        }
+    net.list.run(b)
+}
+
+/// Every index `ix` returns is below P, as the compiler can see from the wire type's range, so
+/// the loop has no bounds checks (the interpreted merge levels of deep stacks are mostly this).
+#[inline(always)]
+fn compare_all<V: Vector, W: Copy, const P: usize>(b: &mut [V; P], list: &[(W, W)], ix: impl Fn(W) -> usize) {
+    for &(i, j) in list {
+        let (i, j) = (ix(i), ix(j));
+        let (x, y) = (b[i], b[j]);
+        b[i] = x.min(y);
+        b[j] = x.max(y);
     }
 }
 
@@ -190,7 +245,8 @@ pub fn apply_interp<V: Vector>(b: &mut [V], plan: &NetPlan) {
     }
 }
 
-/// Run `plan` on the vectors of `b` (at least the plan's `n`; panics otherwise).
+/// Run `plan` on the vectors of `b`: at least `net_len(n)` for an interpreted or hybrid plan,
+/// the plan's `n` otherwise (panics if shorter).
 #[inline(always)]
 pub fn apply<V: Vector>(b: &mut [V], plan: &NetPlan) {
     match plan {
@@ -201,8 +257,8 @@ pub fn apply<V: Vector>(b: &mut [V], plan: &NetPlan) {
             }
         }
         NetPlan::Hybrid { n, chunk, suffix } => {
-            let b = &mut b[..*n];
             if V::UNROLL > 0 {
+                let b = &mut b[..*n];
                 let mut s = 0;
                 while s < *n {
                     let w = (*n - s).min(*chunk);
@@ -213,5 +269,37 @@ pub fn apply<V: Vector>(b: &mut [V], plan: &NetPlan) {
             interp(b, suffix);
         }
         NetPlan::Interp(net) => interp(b, net),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "comparator out of range")]
+    fn rejects_a_wire_in_the_padding() {
+        // 5 wires use `W8`, so index 5 would be a valid `W8` and quietly read padding.
+        Comparators::new(5, vec![(0, 5)]);
+    }
+
+    #[test]
+    fn uses_the_smallest_wire_type() {
+        for (wires, p) in [(1, 1), (2, 2), (3, 4), (5, 8), (33, 64), (256, 256), (257, 512), (512, 512)] {
+            assert_eq!(net_len(wires), p);
+            let size = match Comparators::new(wires, vec![(0, wires as u16 - 1)]).list {
+                Wired::W1(_) => 1,
+                Wired::W2(_) => 2,
+                Wired::W4(_) => 4,
+                Wired::W8(_) => 8,
+                Wired::W16(_) => 16,
+                Wired::W32(_) => 32,
+                Wired::W64(_) => 64,
+                Wired::W128(_) => 128,
+                Wired::W256(_) => 256,
+                Wired::W512(_) => 512,
+            };
+            assert_eq!(size, p, "{wires} wires");
+        }
     }
 }

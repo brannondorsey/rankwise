@@ -117,6 +117,8 @@ pub(crate) fn collapse(
             )
         })
         .collect();
+    // Element counts and every merged stride below must fit the address arithmetic: a layout
+    // whose sizes overflow cannot describe memory, and wrapping would merge dimensions wrongly.
     if dims.iter().any(|d| d.0 == 0) {
         return Ok(Space {
             outer_shape: vec![],
@@ -133,11 +135,17 @@ pub(crate) fn collapse(
     dims.sort_by_key(|d| core::cmp::Reverse(d.1.unsigned_abs()));
     // Merge (outer i, inner i+1) when every array is contiguous across the pair.
     let mut merged: Vec<(usize, isize, Vec<isize>, isize)> = Vec::new();
+    let too_big = || Error::Shape("the shape has more elements than memory can hold".into());
+    dims.iter()
+        .try_fold(1usize, |acc, d| acc.checked_mul(d.0).filter(|&t| t <= isize::MAX as usize))
+        .ok_or_else(too_big)?;
     for d in dims {
         if let Some(last) = merged.last_mut() {
-            let ok = last.1 == d.1 * d.0 as isize
-                && last.2.iter().zip(d.2.iter()).all(|(a, b)| *a == *b * d.0 as isize)
-                && last.3 == d.3 * d.0 as isize;
+            // `d.0` fits an isize (the product of all counts does, checked above)
+            let span = |s: isize| s.checked_mul(d.0 as isize);
+            let ok = span(d.1) == Some(last.1)
+                && last.2.iter().zip(d.2.iter()).all(|(a, b)| span(*b) == Some(*a))
+                && span(d.3) == Some(last.3);
             if ok {
                 last.0 *= d.0;
                 last.1 = d.1;

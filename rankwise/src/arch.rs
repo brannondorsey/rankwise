@@ -50,10 +50,11 @@ pub(crate) trait ClipCompute: crate::simd::Element {
     );
 }
 
-/// Compute vectors a clip needs: the stack, the deviations, and two prefix-sum rows of n + 1.
+/// Compute vectors a clip needs: the stack, the deviations (padded to `net_len` for the
+/// bitonic merger), and two prefix-sum rows of n + 1.
 #[inline(always)]
 fn clip_len(job: &Job) -> usize {
-    4 * job.n + 2
+    3 * job.n + 2 + crate::net::net_len(job.n)
 }
 
 impl ClipCompute for f32 {

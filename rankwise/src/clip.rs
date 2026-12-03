@@ -340,13 +340,13 @@ fn anchored<C: FVector>(cb: &[C], m: C, r: C, uniform: bool, p1: &mut [C], p2: &
 fn mad_range<C: FVector + SortVec>(cb: &[C], d: &mut [C], lo: C, hi: C, med: C, bitonic: &crate::net::NetPlan) -> C {
     let t = lo.token();
     let inf = C::splat(t, C::E::MAX);
-    let d = &mut d[..cb.len()];
     for (k, (dk, &x)) in d.iter_mut().zip(cb).enumerate() {
         *dk = C::select(in_range(k, lo, hi), x.sub(med).abs(), inf);
     }
+    // all of `d` (`net_len` long): the merger then runs without bounds checks
     C::apply_net(t, d, bitonic);
     let cnt = hi.sub(lo);
-    median_range(Rows::of(&*d), sp::<C>(t, 0.0), cnt)
+    median_range(Rows::of(&d[..cb.len()]), sp::<C>(t, 0.0), cnt)
 }
 
 /// astropy `sigma_clip` (fast path) on sorted lanes. Returns the final kept rank range.
@@ -766,7 +766,7 @@ fn load_raw_group<S: Vector, C: FVector<Token = S::Token>>(v: S, g: usize, job: 
 /// Reject, combine and write one block, in compute vectors `C`, one per group of `C::L`
 /// lanes. `C` is a [`crate::simd::pair::Pair`] when the statistics are wider than the data
 /// (see `arch::ClipCompute`), so the two halves' iteration chains overlap. `scratch` holds
-/// `4 * n + 2` vectors.
+/// `3 * n + 2 + net_len(n)` vectors.
 #[cfg_attr(not(target_family = "wasm"), inline(always))]
 #[cfg_attr(target_family = "wasm", inline(never))]
 pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
@@ -779,8 +779,8 @@ pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
     let n = job.n;
     let t = blk.m.token();
     let groups = S::L / C::L;
-    let (cb, rest) = scratch[..4 * n + 2].split_at_mut(n);
-    let (d, p) = rest.split_at_mut(n);
+    let (cb, rest) = scratch[..3 * n + 2 + crate::net::net_len(n)].split_at_mut(n);
+    let (d, p) = rest.split_at_mut(crate::net::net_len(n));
     let mut val = [0f64; MAXL];
     let mut nlow = [0f64; MAXL];
     let mut nhigh = [0f64; MAXL];

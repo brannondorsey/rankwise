@@ -64,15 +64,23 @@ First release of the production library, rebuilt from the `lanestat-proto` proto
   to intrinsic wrappers, the rank gathers (indices clamped into the buffer),
   `#[target_feature]` entry, the lane view of vector slices and one module for caller memory
   (row views that bounds-check before every access, handed to threads one disjoint unit at a
-  time); 403 `unsafe` keywords became 66. Misaligned frames are staged rather than read in
+  time); 403 `unsafe` keywords became 65. Misaligned frames are staged rather than read in
   place. `rw_status_string` takes an `int32_t`, so an out-of-range code is no longer
   undefined. An `out=` that shares memory with the input (or with itself) is computed through
   a temporary in Python, and refused by the JavaScript and C entry points, instead of racing
-  with the threads reading it.
-* **Verification.** 1,178-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
+  with the threads reading it. The Python extension takes the arrays themselves, not
+  addresses: it reads each array's memory from NumPy's own `ndarray.__array_struct__` and
+  checks every frame, output and rejection-map layout against it (in bounds, outputs
+  writeable, no write overlapping a read, another write or itself) before any kernel runs.
+* **Verification.** 1,207-test conformance suite against NumPy 2.5.3, SciPy 1.18.1 and
   astropy 8.0.2 on every ISA; exhaustive 0-1 principle tests; black-box checks against
   Siril 1.2.1; real-data checks on CCD calibration frames against astropy, ccdproc and Siril,
   real Landsat scenes and real NOAA GEFS forecasts.
+  Miri runs in CI on the portable ISA and on AVX2 (`rankwise/tests/miri.rs`): misaligned
+  frames and outputs, direct, skewed and staged reads, interleaved frames (forwards and
+  reversed), strided and reversed outputs and rejection maps, rank gathers, several rows on two
+  threads, each against an independent reference; Miri checks every access for bounds,
+  alignment and provenance and detects data races.
 
 Differences from the prototype: NaN-safe everywhere (no panics, no `unwrap` on NaN),
 quantiles exact at fractional ranks, sigma-clip bounds in float64, no thread pool built per
