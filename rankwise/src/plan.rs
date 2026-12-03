@@ -431,7 +431,10 @@ pub(crate) fn execute(job: Trusted<'_>) -> Result<()> {
 /// For the duration of the call: every frame pointer must be valid for reads of initialized
 /// elements over `shape`/`strides`, which nothing writes; every non-null output (and every
 /// rejection-map frame) must be valid for writes over its strides; and outputs must not
-/// overlap inputs, each other or themselves.
+/// overlap inputs, each other or themselves. Debug builds check the overlap part and panic
+/// before touching memory if it does not hold: exactly for contiguous layouts and any layouts
+/// whose extents are apart, at any size; element by element otherwise, for calls of up to 2^20
+/// elements read and written.
 pub unsafe fn reduce_raw(
     stack: &RawStack,
     op: &Op,
@@ -440,6 +443,9 @@ pub unsafe fn reduce_raw(
     opts: &Options,
 ) -> Result<()> {
     let job = plan(stack, op, outs, mask, opts)?;
+    // Debug builds check that no output overlaps the input, another output or itself.
+    #[cfg(debug_assertions)]
+    crate::contract::check(&job, stack, outs, mask);
     // SAFETY: `job` was planned from these same arguments, and this function's contract is
     // `Trusted::new`'s.
     execute(unsafe { Trusted::new(&job, stack, outs, mask) })
