@@ -437,7 +437,10 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
     let esz = core::mem::size_of::<S::E>();
     let zero = S::splat(t, S::E::ZERO);
 
-    let mut buf: Vec<S> = vec![zero; n.max(1)];
+    // The block buffer and ring slots hold `net_len(n)` vectors so interpreted network levels
+    // run without bounds checks; only the first `n` are data.
+    let np = crate::net::net_len(n);
+    let mut buf: Vec<S> = vec![zero; np];
     let mut raw: Vec<S> = if job.kern.needs_raw() { vec![zero; n] } else { vec![] };
     // Staging tile: n rows of `ts` elements.
     let tile_px = if job.staged {
@@ -477,8 +480,11 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
     let gw = if skew { SKEW_GROUP } else { n.max(1) };
     let ng = n.div_ceil(gw).max(1);
     let rr = ((ng - 1) * line + 1).next_power_of_two();
+    // Slots are `n + 1` apart (not a power of two, so they spread over cache sets); each is
+    // sliced `np` long and may overlap the next slot's first vectors, which the network never
+    // touches (wires past `n`).
     let sstride = n + 1;
-    let mut ring: Vec<S> = if skew { vec![zero; rr * sstride] } else { vec![] };
+    let mut ring: Vec<S> = if skew { vec![zero; (rr - 1) * sstride + np.max(sstride)] } else { vec![] };
     let mut rmask: Vec<S::M> = vec![S::mask_none(t); if skew { rr } else { 0 }];
 
     let mut t0 = u.p0;
@@ -558,14 +564,14 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
                 let slot = i & (rr - 1);
                 anym = rmask[slot];
                 rmask[slot] = S::mask_none(t);
-                &mut ring[slot * sstride..][..n]
+                &mut ring[slot * sstride..][..np]
             } else if full {
-                let buf = &mut buf[..n];
+                let buf = &mut buf[..np];
                 anym =
                     by_missing!(job.missing, has_norm, load_run::<S>(&frames, 0..n, b, buf, sc, of, nd, !job.staged));
                 buf
             } else {
-                let buf = &mut buf[..n];
+                let buf = &mut buf[..np];
                 for (k, (row, dst)) in frames.block(0..n, b, lanes).zip(buf.iter_mut()).enumerate() {
                     pad[..lanes].copy_from_slice(row);
                     let mut x = S::load(t, &pad);
@@ -579,16 +585,16 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
             };
             let any_missing = anym.any();
             if !raw.is_empty() {
-                raw.copy_from_slice(bp);
+                raw.copy_from_slice(&bp[..n]);
             }
             let m = if any_missing {
-                by_missing_k!(job.missing, fill_missing::<S>(bp, nd))
+                by_missing_k!(job.missing, fill_missing::<S>(&mut bp[..n], nd))
             } else {
                 S::splat(t, S::E::from_usize(n))
             };
             let plan = if any_missing && job.kern.per_lane_ranks() { &job.net_full } else { &job.net_fast };
             S::apply_net(t, bp, plan);
-            let blk = Blk { buf: bp, raw: &raw, m, any_missing, lanes, p: blk_p, outs: &io.outs, mask: &io.mask };
+            let blk = Blk { buf: &bp[..n], raw: &raw, m, any_missing, lanes, p: blk_p, outs: &io.outs, mask: &io.mask };
             epilogue::<A, S>(job, &blk, &mut scratch);
             b += lanes;
         }
@@ -958,9 +964,11 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
         Kern::Mad { scale, omit } => {
             let ms = ms!();
             if job.sdt == DType::F32 {
-                mad::<S, A::F32>(job, blk, scratch(&mut sc.f32, n, blk.m.token()), *scale, *omit, &ms, &mut vals);
+                let len = crate::net::net_len(n);
+                mad::<S, A::F32>(job, blk, scratch(&mut sc.f32, len, blk.m.token()), *scale, *omit, &ms, &mut vals);
             } else {
-                mad::<S, A::F64>(job, blk, scratch(&mut sc.f64, n, blk.m.token()), *scale, *omit, &ms, &mut vals);
+                let len = crate::net::net_len(n);
+                mad::<S, A::F64>(job, blk, scratch(&mut sc.f64, len, blk.m.token()), *scale, *omit, &ms, &mut vals);
             }
             blk.outs[0].put(blk.p, &vals, lanes);
         }
@@ -1118,7 +1126,8 @@ fn mad<S: SortVec, C: SortVec<Token = S::Token> + FVector>(
     let n = job.n;
     let t = blk.m.token();
     let groups = S::L / C::L;
-    let d = &mut scratch[..n];
+    // `net_len(n)` vectors: the bitonic merger runs without bounds checks (only `n` are data)
+    let d = &mut scratch[..crate::net::net_len(n)];
     // Without missing values every lane has all n values, so the middle ranks are the same in
     // every lane: read them as whole vectors instead of lane by lane.
     let uniform = !blk.any_missing;
