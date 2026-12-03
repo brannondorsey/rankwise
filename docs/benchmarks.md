@@ -26,6 +26,7 @@ Every number here comes from the scripts in [`bench/`](../bench) and the JSON th
 | imcombiners 0.1 | sigma-clipped mean | 4.01 | 955.5 | 28.4× | mean differs from astropy's by up to 1.9% |
 | astropy 8.0 sigma_clip | sigma-clipped mean | 4.82 | 1148.4 | 34.1× | mean differs from astropy's by up to 0% |
 | ccdproc 2.5 Combiner (1 pass) | sigma-clipped mean | 9.54 | 2274.4 | 67.6× | mean differs from astropy's by up to 49% |
+| NumPy 2.5 nanmedian/nanstd loop | sigma-clipped mean | 36.1 | 8595.9 | 255.3× | astropy kept counts identical on 100% of pixels |
 | rankwise · AVX-512 | median | 0.0716 | 17.1 | 1.0× | identical to np.median |
 | rankwise · AVX2 | median | 0.0951 | 22.7 | 1.3× | identical to np.median |
 | rankwise · scalar | median | 0.248 | 59.2 | 3.5× | identical to np.median |
@@ -44,15 +45,15 @@ reducers and imcombiners clip differently from astropy (they do not re-apply the
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="img/bench_sweep_dark.png"><img alt="Depth sweep" src="img/bench_sweep_light.png"></picture>
 
-| Frames | rankwise median | rankwise σ-clip | reducers median | imcombiners median | reducers σ-clip | imcombiners σ-clip | NumPy median | median speedup | σ-clip speedup |
-|---|---|---|---|---|---|---|---|---|---|
-| 8 | 2.2 | 12.9 | 92 | 83 | 187 | 187 | 139 | 37.4× | 14.4× |
-| 15 | 4.0 | 19.7 | 205 | 198 | 438 | 471 | 287 | 48.9× | 22.3× |
-| 31 | 14.0 | 39.1 | 380 | 357 | 839 | 945 | 753 | 25.5× | 21.5× |
-| 63 | 40.2 | 84.9 | 638 | 674 | 1660 | 1905 | 1724 | 15.9× | 19.6× |
-| 127 | 94.5 | 220.8 | 1195 | 1198 | 3714 | 3768 | 3392 | 12.6× | 16.8× |
-| 255 | 230.8 | 508.6 | 2273 | 2314 | 8055 | 8626 | 6682 | 9.9× | 15.8× |
-| 511 | 614.6 | 1221.9 | 4454 | 5001 | 17453 | 18738 | 13882 | 7.2× | 14.3× |
+| Frames | rankwise median | rankwise σ-clip | reducers median | imcombiners median | reducers σ-clip | imcombiners σ-clip | NumPy median | NumPy σ-clip | median speedup | σ-clip speedup |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 8 | 2.2 | 12.9 | 92 | 83 | 187 | 187 | 139 | 775 | 37.4× | 14.4× |
+| 15 | 4.0 | 19.7 | 205 | 198 | 438 | 471 | 287 | 2912 | 48.9× | 22.3× |
+| 31 | 14.0 | 39.1 | 380 | 357 | 839 | 945 | 753 | 9024 | 25.5× | 21.5× |
+| 63 | 40.2 | 84.9 | 638 | 674 | 1660 | 1905 | 1724 | 17874 | 15.9× | 19.6× |
+| 127 | 94.5 | 220.8 | 1195 | 1198 | 3714 | 3768 | 3392 | 40359 | 12.6× | 16.8× |
+| 255 | 230.8 | 508.6 | 2273 | 2314 | 8055 | 8626 | 6682 | 102177 | 9.9× | 15.8× |
+| 511 | 614.6 | 1221.9 | 4454 | 5001 | 17453 | 18738 | 13882 | 205755 | 7.2× | 14.3× |
 
 ns per output pixel, one core, AVX-512. Speedup is against the faster of reducers and imcombiners.
 
