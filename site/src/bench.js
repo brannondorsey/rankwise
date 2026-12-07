@@ -62,7 +62,7 @@ function sweep() {
   const data = B.sweep;
   const series = {
     median: [["rankwise", "rankwise_median"], ["reducers", "reducers_median"], ["imcombiners", "imcombiners_median"], ["NumPy", "numpy_median"]],
-    sigclip: [["rankwise", "rankwise_sigclip"], ["reducers", "reducers_sigclip"], ["imcombiners", "imcombiners_sigclip"]],
+    sigclip: [["rankwise", "rankwise_sigclip"], ["reducers", "reducers_sigclip"], ["imcombiners", "imcombiners_sigclip"], ["NumPy", "numpy_sigclip"]],
   };
   const greys = ["#9ba5b7", "#6c7689", "#4b5466"];
   function speedups(o) {
@@ -76,9 +76,12 @@ function sweep() {
     const L = 44, R = W < 560 ? 70 : 96, T = 10, Bm = 28;
     const lx = (n) => Math.log2(n), x0 = lx(8), x1 = lx(511);
     const X = (n) => L + ((lx(n) - x0) / (x1 - x0)) * (W - L - R);
-    const y0 = Math.log10(2), y1 = Math.log10(30000);
+    // one y range for both tabs, so switching keeps the axis still
+    const top = Math.max(...Object.values(series).flat().flatMap(([, k]) => data.map((r) => r[k] ?? 0)));
+    const y0 = Math.log10(2), y1 = Math.log10(top * 1.6);
     const Y = (v) => T + (1 - (Math.log10(v) - y0) / (y1 - y0)) * (H - T - Bm);
-    for (const v of [10, 100, 1000, 10000]) {
+    const ticks = [10, 100, 1000, 10000, 100000, 1000000].filter((v) => v < top * 1.6);
+    for (const v of ticks) {
       el("line", { class: "grid", x1: L, x2: W - R, y1: Y(v), y2: Y(v) }, svg);
       el("text", { x: L - 8, y: Y(v) + 4, "text-anchor": "end" }, svg).textContent = v >= 1000 ? `${v / 1000}k` : v;
     }
@@ -108,7 +111,7 @@ function sweep() {
     for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 14);
     for (const e of ends) el("text", { class: "lbl", x: W - R + 8, y: e.y + 4, fill: e.c, style: `fill:${e.c}` }, svg).textContent = e.name;
     el("text", { x: W - R + 16, y: H - 8, "text-anchor": "start" }, svg).textContent = "frames";
-    el("text", { x: L + 6, y: Y(10000) - 8, "text-anchor": "start" }, svg).textContent = "ns per pixel · log";
+    el("text", { x: L + 6, y: Y(ticks[ticks.length - 1]) - 8, "text-anchor": "start" }, svg).textContent = "ns per pixel · log";
     // crosshair
     const ch = el("g", { style: "opacity:0" }, svg);
     const vl = el("line", { y1: T, y2: H - Bm, stroke: "rgba(255,255,255,0.25)", "stroke-dasharray": "3 3" }, ch);
