@@ -51,9 +51,9 @@ jobs:
     name: Miri
     runs-on: ubuntu-latest
     env:
-      # Miri hides the host environment: forward the ISA choice. Permissive provenance until
-      # the engine keeps caller addresses as pointers (strict then).
-      MIRIFLAGS: -Zmiri-permissive-provenance -Zmiri-env-forward=RANKWISE_ISA
+      # Miri hides the host environment: forward the ISA choice. Strict provenance: caller
+      # addresses stay pointers all the way to each access, so an integer-to-pointer cast fails.
+      MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-env-forward=RANKWISE_ISA
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
