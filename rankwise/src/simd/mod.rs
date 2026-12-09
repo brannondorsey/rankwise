@@ -83,14 +83,14 @@ pub(crate) use vector_type;
 pub(crate) unsafe trait Pod: Copy + 'static {}
 macro_rules! pod {
     ($($t:ty),* $(,)?) => {
-        // SAFETY: integers, floats and SIMD register types have no padding and accept every bit
-        // pattern.
+        // SAFETY: integers, floats, SIMD register types and arrays of them have no padding and
+        // accept every bit pattern.
         $(unsafe impl Pod for $t {})*
     };
 }
-pod!(u8, u16, i16, u32, i32, u64, i64, f32, f64);
-// SAFETY: an array of plain data has no padding between or after its elements.
-unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
+// Arrays of plain data have no padding between or after their elements: these are the
+// portable ISA's registers.
+pod!(u8, u16, i16, u32, i32, u64, i64, f32, f64, [f32; 8], [f64; 4], [u16; 16]);
 #[cfg(target_arch = "x86_64")]
 pod!(
     core::arch::x86_64::__m128i,

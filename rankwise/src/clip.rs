@@ -896,14 +896,14 @@ pub(crate) fn clip_block<S: SortVec, C: FVector + SortVec<Token = S::Token>>(
     }
     if plan.has_mask {
         let mut xs = [0f64; MAXL];
-        let mut rej = [0u8; MAXL];
+        let mut rej = [false; MAXL];
         for (&x, row) in blk.raw[..n].iter().zip(blk.mask) {
             let miss = miss_mask(x, job.missing).bits();
             lanes_f64(x, &mut xs);
             for i in 0..lanes {
-                rej[i] = ((miss >> i) & 1 == 1 || !(xs[i] >= vlo[i] && xs[i] <= vhi[i])) as u8;
+                rej[i] = (miss >> i) & 1 == 1 || !(xs[i] >= vlo[i] && xs[i] <= vhi[i]);
             }
-            row.put_u8(blk.p, &rej[..lanes]);
+            row.put_mask(blk.p, &rej[..lanes]);
         }
     }
 }

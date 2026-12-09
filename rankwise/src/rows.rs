@@ -3,6 +3,7 @@
 //! the row views made from it check every index against the row length before touching memory.
 
 use crate::engine::{Job, Unit, MAXL};
+use crate::frames::{Out, Sample};
 use crate::layout::{RawMask, RawOut, RawStack};
 use crate::simd::{lanes, Element, Pod, Vector};
 use crate::spec::DType;
@@ -47,6 +48,51 @@ impl<'a> Trusted<'a> {
             "job planned from other arguments"
         );
         Trusted { job, frames: stack.frames.to_vec(), outs: outs.iter().map(|o| (o.ptr, o.dtype)).collect(), mask }
+    }
+
+    /// [`Trusted::new`] for borrowed buffers, without `unsafe`: the borrows keep every buffer
+    /// valid for `'a`, the frames unwritten and the outputs and rejection map unaliased, and this
+    /// checks that `job`'s layout reaches only their elements: one row (every row offset is 0) of
+    /// `npix` pixels, one element apart, no more pixels than any buffer holds. Rejection-map
+    /// rows are written only with 0 or 1 ([`OutRow::put_mask`]), valid `bool`s. Panics if `job`
+    /// was planned for another layout.
+    pub fn borrowed<T: Sample>(
+        job: &'a Job,
+        frames: &[&'a [T]],
+        outs: &'a mut [Out<'_>],
+        mask: Option<&'a mut [&'_ mut [bool]]>,
+    ) -> Self {
+        let sp = &job.space;
+        let reaches = |len: usize, ps: isize, size: usize| {
+            sp.rows() == 1 && sp.npix <= len && (sp.npix <= 1 || ps == size as isize)
+        };
+        assert!(
+            job.n == frames.len()
+                && job.in_dtype == T::DTYPE
+                && frames.iter().all(|f| reaches(f.len(), sp.in_ps, size_of::<T>()))
+                && outs.len() == sp.out_ps.len(),
+            "job planned for other buffers"
+        );
+        let outs = outs
+            .iter_mut()
+            .zip(&sp.out_ps)
+            .map(|(o, &ps)| {
+                let (r, len) = o.raw();
+                assert!(len.is_none_or(|l| reaches(l, ps, r.dtype.size())), "job planned for other buffers");
+                (r.ptr, r.dtype)
+            })
+            .collect();
+        let mask = match mask {
+            None => vec![],
+            Some(m) => {
+                assert!(
+                    m.len() == job.n && m.iter().all(|s| reaches(s.len(), sp.mask_ps, 1)),
+                    "job planned for other buffers"
+                );
+                m.iter_mut().map(|s| s.as_mut_ptr() as *mut u8).collect()
+            }
+        };
+        Trusted { job, frames: frames.iter().map(|f| f.as_ptr() as *const u8).collect(), outs, mask }
     }
 
     /// The work queue of units `us`, from which any number of threads take units and their
@@ -412,11 +458,11 @@ impl OutRow<'_> {
         true
     }
 
-    /// Write bytes to pixels `p .. p + v.len()` of a `u8` row (the rejection map). Panics if
-    /// they are outside the unit.
+    /// Write flags to pixels `p .. p + v.len()` of a rejection-map row, as bytes 0 or 1 (so a
+    /// map of `bool`s stays valid). Panics if they are outside the unit.
     #[inline(always)]
-    pub fn put_u8(&self, p: usize, v: &[u8]) {
+    pub fn put_mask(&self, p: usize, v: &[bool]) {
         assert!(self.dtype == DType::U8, "not a byte row");
-        self.write(p, v.len(), |i| v[i])
+        self.write(p, v.len(), |i| v[i] as u8)
     }
 }

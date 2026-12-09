@@ -1,7 +1,8 @@
 //! Safe API over frame lists: one slice per frame, every slice the same length.
 
 use crate::layout::{RawMask, RawOut, RawStack};
-use crate::plan::{reduce_raw, Options};
+use crate::plan::{execute, plan, Options};
+use crate::rows::Trusted;
 use crate::spec::{Clip, DType, NanPolicy, Op, QForm, QuantileSpec};
 use crate::{Error, Result};
 
@@ -31,7 +32,7 @@ pub enum Out<'a> {
 }
 
 impl Out<'_> {
-    fn raw(&mut self) -> (RawOut<'static>, Option<usize>) {
+    pub(crate) fn raw(&mut self) -> (RawOut<'static>, Option<usize>) {
         static S4: [isize; 1] = [4];
         static S8: [isize; 1] = [8];
         static S2: [isize; 1] = [2];
@@ -105,24 +106,21 @@ pub fn reduce_frames<T: Sample>(
         }
         raws.push(r);
     }
-    let mut mptrs: Vec<*mut u8> = vec![];
-    let mstrides = [1isize];
-    let rm;
-    let mask_ref = match mask {
+    let mut mask = mask;
+    let mptrs: Vec<*mut u8> = match mask.as_deref_mut() {
         Some(m) => {
             if m.len() != n || m.iter().any(|s| s.len() != npix) {
                 return Err(Error::Shape("rejection map must match the frames".into()));
             }
-            mptrs = m.iter_mut().map(|s| s.as_mut_ptr() as *mut u8).collect();
-            rm = RawMask { frames: &mptrs, dtype: DType::Bool, strides: &mstrides };
-            Some(&rm)
+            m.iter_mut().map(|s| s.as_mut_ptr() as *mut u8).collect()
         }
-        None => None,
+        None => vec![],
     };
-    let _ = &mptrs;
-    // SAFETY: slices are valid for npix elements and the borrow checker keeps outputs
-    // disjoint from the shared input borrows.
-    unsafe { reduce_raw(&stack, op, &raws, mask_ref, opts) }
+    let mstrides = [1isize];
+    let rm = RawMask { frames: &mptrs, dtype: DType::Bool, strides: &mstrides };
+    let job = plan(&stack, op, &raws, mask.is_some().then_some(&rm), opts)?;
+    // The plan only described the layout; the borrows themselves are what `execute` touches.
+    execute(Trusted::borrowed(&job, frames, outs, mask))
 }
 
 /// `np.median(stack, axis=0)` over a list of frames.
