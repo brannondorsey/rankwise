@@ -6,8 +6,25 @@ use crate::rows::Trusted;
 use crate::spec::{Clip, DType, NanPolicy, Op, QForm, QuantileSpec};
 use crate::{Error, Result};
 
-/// Input element types: `f32`, `f64`, `u16`.
-pub trait Sample: Copy + Send + Sync + 'static {
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+    impl Sealed for u16 {}
+}
+
+/// Input element types: `f32`, `f64`, `u16`. Sealed: frames are read as elements of `DTYPE`,
+/// so only types that are exactly those bytes, valid for every bit pattern, implement it.
+///
+/// ```compile_fail
+/// #[derive(Clone, Copy)]
+/// struct Byte(u8);
+/// // would read eight bytes per one-byte element
+/// impl rankwise::Sample for Byte {
+///     const DTYPE: rankwise::DType = rankwise::DType::F64;
+/// }
+/// ```
+pub trait Sample: sealed::Sealed + Copy + Send + Sync + 'static {
     const DTYPE: DType;
 }
 impl Sample for f32 {

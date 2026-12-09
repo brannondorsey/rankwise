@@ -687,7 +687,7 @@ fn streaming<S: Vector, K: MissK, const NORM: bool>(
             lanes_f64(r, &mut vals);
             let bad = if omit { seen_valid.bits() ^ lane_bits(S::L) } else { seen_missing.bits() };
             if bad != 0 {
-                let f = fill_value(job, outs[0].dtype);
+                let f = fill_value(job, outs[0].dtype());
                 for (i, v) in vals.iter_mut().enumerate().take(lanes) {
                     if (bad >> i) & 1 == 1 {
                         *v = f;
@@ -781,7 +781,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
                 if !blk.any_missing && blk.outs[j].put_vec(blk.p, blk.buf[r], lanes) {
                     continue;
                 }
-                let fill = fill_value(job, blk.outs[j].dtype);
+                let fill = fill_value(job, blk.outs[j].dtype());
                 lanes_f64(blk.buf[r], &mut vals);
                 if blk.any_missing {
                     let short = fewer_than(blk.m, r + 1); // rank r is missing

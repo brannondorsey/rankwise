@@ -97,11 +97,12 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
     `Copy`, `Send` nor `Sync`: `Trusted::units` checks that the units are disjoint, and
     threads take units and their views from the resulting `rows::Units`, which hands out each
     one once and whose `unsafe impl Sync` is where that argument is written down. Every output
-    and rejection-map element is written by one function, `OutRow::write`, after it checks the
-    pixel range and the element size; rejection maps are written from `bool`s, so they hold
-    only 0 or 1. `reduce_frames` takes no contract on faith: `Trusted::borrowed` builds the
-    same views from its borrowed slices, without `unsafe`, after checking that the plan
-    reaches only their elements.
+    and rejection-map element the engine writes goes through one function, `OutRow::write`,
+    after it checks the pixel range and the element size; rejection-map rows are `bool` rows,
+    so every write to them is 0 or 1. `reduce_frames` takes no contract on faith:
+    `Trusted::borrowed` builds the same views from its borrowed slices, without `unsafe`, after
+    checking that the plan reaches only their elements. Its element type is a `Sample`, a
+    sealed trait (`f32`, `f64`, `u16`), so the dtype the engine reads is the slices' own.
   * *Formal verification.* [Anneal](https://github.com/google/anneal) (0.2.0-alpha) was tried
     on the guard in front of that write (`OutRow::holds`). It does not apply yet: its stable
     profile admits pointer-free scalar code only (no raw pointers, slices, SIMD intrinsics or

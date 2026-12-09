@@ -53,9 +53,10 @@ impl<'a> Trusted<'a> {
     /// [`Trusted::new`] for borrowed buffers, without `unsafe`: the borrows keep every buffer
     /// valid for `'a`, the frames unwritten and the outputs and rejection map unaliased, and this
     /// checks that `job`'s layout reaches only their elements: one row (every row offset is 0) of
-    /// `npix` pixels, one element apart, no more pixels than any buffer holds. Rejection-map
-    /// rows are written only with 0 or 1 ([`OutRow::put_mask`]), valid `bool`s. Panics if `job`
-    /// was planned for another layout.
+    /// `npix` pixels, one element apart, no more pixels than any buffer holds. Frames are read
+    /// as `job.in_dtype`, which must be `T`'s (`Sample` is sealed to types that are exactly
+    /// their dtype's bytes). Rejection-map rows are `bool` rows, written only with 0 or 1.
+    /// Panics if `job` was planned for another layout.
     pub fn borrowed<T: Sample>(
         job: &'a Job,
         frames: &[&'a [T]],
@@ -69,7 +70,8 @@ impl<'a> Trusted<'a> {
         assert!(
             job.n == frames.len()
                 && job.in_dtype == T::DTYPE
-                && frames.iter().all(|f| reaches(f.len(), sp.in_ps, size_of::<T>()))
+                && size_of::<T>() == job.in_dtype.size()
+                && frames.iter().all(|f| reaches(f.len(), sp.in_ps, job.in_dtype.size()))
                 && outs.len() == sp.out_ps.len(),
             "job planned for other buffers"
         );
@@ -114,7 +116,8 @@ impl<'a> Trusted<'a> {
 
 /// Units of a [`Trusted`] job, each handed out once, on whichever thread asks. Units are
 /// disjoint and each one's views write only its own pixels (outputs overlap nothing:
-/// [`Trusted::new`]), so threads sharing the queue never write the same element.
+/// [`Trusted::new`]'s contract, or [`Trusted::borrowed`]'s borrows and one-element pixel step),
+/// so threads sharing the queue never write the same element.
 pub(crate) struct Units<'a> {
     mem: Trusted<'a>,
     us: Vec<Unit>,
@@ -125,7 +128,8 @@ pub(crate) struct Units<'a> {
 // unit out once (an atomic counter). Views are made on the thread that takes the unit and stay
 // there (raw pointers: not `Send`); they read frames nobody writes and write only their own
 // unit's pixels, which no other unit's views touch (`Trusted::units` checks the units are
-// disjoint; `Trusted::new`'s contract, that written memory overlaps nothing else). So threads
+// disjoint; `Trusted::new`'s contract, or `Trusted::borrowed`'s exclusive borrows and
+// one-element pixel step, that written memory overlaps nothing else). So threads
 // sharing a `Units` never race. (Raw pointers make it `!Sync` by default; this is the one
 // place that is undone.)
 unsafe impl Sync for Units<'_> {}
@@ -190,7 +194,8 @@ fn unit_io<'a>(mem: &Trusted<'a>, u: Unit) -> RowIo<'a> {
             .iter()
             .map(|&a| OutRow {
                 ptr: a.wrapping_offset(mask_off),
-                dtype: DType::U8,
+                // bool, not u8: `put` then writes 0 or 1 too, so the map stays valid `bool`s
+                dtype: DType::Bool,
                 ps: job.space.mask_ps,
                 lo,
                 span: hi - lo,
@@ -212,7 +217,7 @@ impl core::ops::Deref for Trusted<'_> {
 pub(crate) struct RowIo<'a> {
     pub frames: InRows<'a>,
     pub outs: Vec<OutRow<'a>>,
-    /// One per frame (rejection map), `u8` elements.
+    /// One per frame (rejection map): `bool` rows (bytes 0 or 1, whatever the map's dtype).
     pub mask: Vec<OutRow<'a>>,
 }
 
@@ -373,7 +378,8 @@ impl<'a, E: Element> Frames<'a, E> {
 #[derive(Clone, Copy)]
 pub(crate) struct OutRow<'a> {
     ptr: *mut u8,
-    pub dtype: DType,
+    // private: `write` trusts it to be the row's element type
+    dtype: DType,
     ps: isize,
     /// The unit's pixels: `lo .. lo + span`.
     lo: usize,
@@ -382,6 +388,11 @@ pub(crate) struct OutRow<'a> {
 }
 
 impl OutRow<'_> {
+    /// The row's element type.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
     /// Whether pixels `p .. p + n` are in this unit (two compares).
     #[inline(always)]
     fn holds(&self, p: usize, n: usize) -> bool {
@@ -397,7 +408,10 @@ impl OutRow<'_> {
         if self.ptr.is_null() {
             return;
         }
-        assert!(size_of::<T>() == self.dtype.size() && self.holds(p, n), "pixels outside the unit");
+        assert!(
+            size_of::<T>() == self.dtype.size() && self.holds(p, n),
+            "pixels outside the unit, or the wrong element size"
+        );
         let base = self.ptr.wrapping_offset(p as isize * self.ps);
         macro_rules! strided {
             ($step:expr) => {
@@ -462,7 +476,7 @@ impl OutRow<'_> {
     /// map of `bool`s stays valid). Panics if they are outside the unit.
     #[inline(always)]
     pub fn put_mask(&self, p: usize, v: &[bool]) {
-        assert!(self.dtype == DType::U8, "not a byte row");
+        assert!(self.dtype == DType::Bool, "not a rejection-map row");
         self.write(p, v.len(), |i| v[i] as u8)
     }
 }

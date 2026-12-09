@@ -306,7 +306,8 @@ fn clip_writes_strided_rejection_map() {
 
 /// The safe frame-list API, whose caller-memory view comes from the borrows themselves
 /// (`Trusted::borrowed`): a clip writing all three outputs and a `bool` rejection map, read
-/// directly and staged, on two threads; and `u16` frames into a float64 median.
+/// directly and staged; the same past 4096 pixels, where the row splits into two units that
+/// two threads write at once; and `u16` frames into a float64 median.
 #[test]
 fn frame_list_api() {
     let (n, npix) = (7usize, 45usize);
@@ -328,6 +329,21 @@ fn frame_list_api() {
                 assert_eq!(m[p], k == 3, "{staging:?} frame {k} pixel {p}");
             }
         }
+    }
+    // Two units: the planner splits a row only past 4096 pixels. Three frames, none rejected.
+    let npix2 = 4096 + 64;
+    let data: Vec<Vec<f32>> = (0..3).map(|k| (0..npix2).map(|p| x(k, p)).collect()).collect();
+    let frames: Vec<&[f32]> = data.iter().map(|f| f.as_slice()).collect();
+    let (mut val, mut lo, mut hi) = (vec![0f32; npix2], vec![-1i64; npix2], vec![-1i64; npix2]);
+    let mut maps = vec![vec![true; npix2]; 3];
+    let mut mrefs: Vec<&mut [bool]> = maps.iter_mut().map(|m| m.as_mut_slice()).collect();
+    let mut outs = [Out::F32(&mut val), Out::I64(&mut lo), Out::I64(&mut hi)];
+    reduce_frames(&frames, &Op::Clip(Clip::sigma(2.0, 2.0)), &mut outs, Some(&mut mrefs), &opts(2, Staging::Auto))
+        .unwrap();
+    for p in 0..npix2 {
+        assert_eq!(val[p], (p % 3 + 1) as f32, "two units, pixel {p}");
+        assert_eq!((lo[p], hi[p]), (0, 0), "two units, pixel {p}");
+        assert!(maps.iter().all(|m| !m[p]), "two units, pixel {p}");
     }
     let data: Vec<Vec<u16>> = (0..n).map(|k| (0..npix).map(|p| value(k, p) as u16).collect()).collect();
     let frames: Vec<&[u16]> = data.iter().map(|f| f.as_slice()).collect();
