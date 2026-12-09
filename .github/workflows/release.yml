@@ -1,37 +1,40 @@
 name: Release
 
 # Publishes a v* tag to PyPI, crates.io and npm with trusted publishing (OIDC): no stored tokens.
+# Manual runs rebuild and publish npm only, using the selected ref's package version.
 # Each registry must list this repo, this workflow file (release.yml) and the environment
 # named below as a trusted publisher. See HANDOFF.md, "Releasing".
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   check:
-    name: Tag matches crate version
+    name: Release versions agree
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - name: Compare tag with workspace version
+      - name: Compare release versions
         run: |
           version=$(cargo metadata --no-deps --format-version 1 \
             | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rankwise"))')
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match rankwise $version"
             exit 1
           fi
           npm_version=$(node -p 'require("./rankwise-js/package.json").version')
-          if [ "v$npm_version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match rankwise-js/package.json $npm_version"
+          if [ "$npm_version" != "$version" ]; then
+            echo "::error::rankwise-js/package.json $npm_version does not match rankwise $version"
             exit 1
           fi
 
   wheels:
+    if: github.event_name == 'push'
     needs: check
     uses: ./.github/workflows/wheels.yml
 
@@ -89,8 +92,11 @@ jobs:
 
   npm:
     name: Publish to npm
-    # After the wheels build too, so a release ships to every registry or none.
+    # Tagged releases wait for wheels; manual runs publish only npm.
     needs: [wheels, npm-packages]
+    if: >-
+      ${{ !cancelled() && needs.npm-packages.result == 'success' &&
+          (needs.wheels.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     environment:
       name: npm
@@ -115,5 +121,5 @@ jobs:
           for f in $(ls release/*.tgz | grep -vxF "$main") "$main"; do
             id=$(tar -xzOf "$f" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); `${p.name}@${p.version}`')
             if npm view "$id" version >/dev/null 2>&1; then echo "$id is already published"; continue; fi
-            npm publish "$f" --access public
+            npm publish "./$f" --access public
           done
