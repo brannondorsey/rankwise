@@ -1,6 +1,7 @@
 //! Caller memory. This module is the only place the engine reads inputs or writes outputs
-//! through raw pointers: [`Trusted`] carries `reduce_raw`'s safety contract for one job, and
-//! the row views made from it check every index against the row length before touching memory.
+//! through raw pointers: [`Trusted`] carries `reduce_raw`'s safety contract for one job (or,
+//! for `reduce_frames`, what its borrows guarantee), and the row views made from it check
+//! every index against the row length before touching memory.
 
 use crate::engine::{Job, Unit, MAXL};
 use crate::frames::{Out, Sample};
@@ -14,8 +15,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// A job and the caller memory it may access: every frame, output and rejection-map address
 /// is valid as [`crate::reduce_raw`] requires, for `'a`. The addresses stay pointers (with
-/// their provenance) from the caller's [`RawStack`], [`RawOut`]s and [`RawMask`] to every read
-/// and write; no integer is ever turned back into a pointer.
+/// their provenance) from the caller's [`RawStack`], [`RawOut`]s and [`RawMask`] (or borrowed
+/// slices: [`Trusted::borrowed`]) to every read and write; no integer is ever turned back into
+/// a pointer.
 ///
 /// Neither `Copy`, `Send` nor `Sync`: views of its memory come only from [`Trusted::units`],
 /// which hands each of a set of disjoint units to one thread, so no two threads write the same

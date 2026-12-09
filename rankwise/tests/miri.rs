@@ -306,8 +306,9 @@ fn clip_writes_strided_rejection_map() {
 
 /// The safe frame-list API, whose caller-memory view comes from the borrows themselves
 /// (`Trusted::borrowed`): a clip writing all three outputs and a `bool` rejection map, read
-/// directly and staged; the same past 4096 pixels, where the row splits into two units that
-/// two threads write at once; and `u16` frames into a float64 median.
+/// directly and staged; the same past 4096 pixels, where the row splits into two units for two
+/// workers (each takes units from a shared queue, so normally one each, concurrently); and
+/// `u16` frames into a float64 median.
 #[test]
 fn frame_list_api() {
     let (n, npix) = (7usize, 45usize);
