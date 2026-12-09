@@ -29,9 +29,9 @@ const composite = rw.median(scenes, { nodata: 0, threads: 8 });                 
 The other options and functions follow NumPy's names, written in camelCase. It reduces **float32, float64 and uint16** directly.
 Uint8Array and ImageData's Uint8ClampedArray are widened to uint16.
 
-> The packages are not on npm yet (the names are unregistered). Build from this repository:
-> `node rankwise-js/scripts/build.mjs --all` (needs Rust, and `rustup target add wasm32-unknown-unknown`),
-> then import `rankwise-js/js/node.js` (Node, Bun, Deno) or `rankwise-js/js/rankwise.js` (browsers).
+Install from npm with `npm install @rankwise-js/rankwise`. To build from source, run
+`node rankwise-js/scripts/build.mjs --all` (needs Rust and `rustup target add wasm32-unknown-unknown`),
+then import `rankwise-js/js/node.js` (Node, Bun, Deno) or `rankwise-js/js/rankwise.js` (browsers).
 
 ## Backends: native or WebAssembly
 
