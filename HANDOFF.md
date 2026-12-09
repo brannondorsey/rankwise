@@ -100,7 +100,7 @@ aarch64 Linux and macOS arm64. MSRV is 1.89 (checked in CI).
 ### Releasing
 
 `release.yml` runs on `v*` tags: it checks the tag matches the workspace version, builds
-wheels and the sdist (`wheels.yml`), then publishes to PyPI and crates.io with trusted
+wheels and the sdist (`wheels.yml`), then publishes to PyPI, crates.io and npm with trusted
 publishing (OIDC). The repo stores no registry tokens. One-time setup per registry:
 
 * **crates.io**: the first `cargo publish -p rankwise` is manual (trusted publishing needs
@@ -123,6 +123,11 @@ publishing (OIDC). The repo stores no registry tokens. One-time setup per regist
 
 Optionally add required reviewers to the `pypi`, `crates-io` and `npm` environments in the repo
 settings so a pushed tag waits for approval before publishing.
+
+To retry npm without republishing Python or Rust, run the **Release** workflow manually on
+`main` (`gh workflow run release.yml --ref main`). It rebuilds the npm packages from that ref
+and publishes its current package version, skipping versions already on npm. Do not move an
+existing release tag to retry publishing.
 
 ## 4. Open items, in priority order
 
