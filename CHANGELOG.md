@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.2.0 (2026-12-09)
 
 ### Performance (since the first 0.1.0 draft)
 
@@ -26,7 +26,8 @@
   float64 data, where values sit exactly on a bound: 1,290 of 15.3 M pixels, against
   2,986 before. Continuous data, float32 and uint16 match everywhere.
 
-First release of the production library, rebuilt from the `lanestat-proto` prototype.
+First full release of the production library, rebuilt from the `lanestat-proto` prototype,
+including the first JavaScript release on npm.
 
 * **Core.** One generic kernel compiled for AVX-512, AVX2, NEON and a portable fallback,
   chosen at runtime (`RANKWISE_ISA` overrides). Rank-pruned Batcher networks,
