@@ -418,11 +418,12 @@ impl OutRow<'_> {
         macro_rules! strided {
             ($step:expr) => {
                 for i in 0..n {
+                    let v = val(i);
                     // SAFETY: pixel p + i is in this unit (checked above), of a row `Trusted`
                     // makes valid for writes of `dtype`, whose size `T` has (checked above);
                     // only this unit's thread writes them (`Units`). Unaligned writes need no
                     // alignment.
-                    unsafe { (base.wrapping_offset(i as isize * $step) as *mut T).write_unaligned(val(i)) };
+                    unsafe { (base.wrapping_offset(i as isize * $step) as *mut T).write_unaligned(v) };
                 }
             };
         }
