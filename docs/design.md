@@ -89,20 +89,22 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
     lanes (checked size and alignment), and loads/stores are bounds-checked copies that
     compile to plain vector moves. Buffers, the staging tile, the skew ring and scratch are
     typed `Vec`s; comparator networks index slices (the generated networks take `&mut [V; N]`).
-  * *Caller memory.* `reduce_raw` is the one place its contract enters (`rows::Trusted`);
+  * *Caller memory.* `reduce_raw` is the one place a contract on caller memory enters
+    (`rows::Trusted::new`; `reduce_frames` builds the same `Trusted` from its borrows, below);
     `rows.rs` turns it into row views whose reads and writes check the pixel range first. The
-    direct path borrows frames as slices, so misaligned frames are staged instead. The caller's
-    addresses stay pointers from `reduce_raw`'s arguments to every access (no integer is turned
-    back into a pointer, so Miri's strict-provenance mode applies). `Trusted` is neither
-    `Copy`, `Send` nor `Sync`: `Trusted::units` checks that the units are disjoint, and
-    threads take units and their views from the resulting `rows::Units`, which hands out each
-    one once and whose `unsafe impl Sync` is where that argument is written down. Every output
-    and rejection-map element the engine writes goes through one function, `OutRow::write`,
-    after it checks the pixel range and the element size; rejection-map rows are `bool` rows,
-    so every write to them is 0 or 1. `reduce_frames` takes no contract on faith:
-    `Trusted::borrowed` builds the same views from its borrowed slices, without `unsafe`, after
-    checking that the plan reaches only their elements. Its element type is a `Sample`, a
-    sealed trait (`f32`, `f64`, `u16`), so the dtype the engine reads is the slices' own.
+    direct path borrows frames as slices, so misaligned frames are staged instead. The
+    caller's addresses stay pointers from `reduce_raw`'s arguments (or the borrowed slices) to
+    every access (no integer is turned back into a pointer, so Miri's strict-provenance mode
+    applies). `Trusted` is neither `Copy`, `Send` nor `Sync`: `Trusted::units` checks that the
+    units are disjoint, and threads take units and their views from the resulting
+    `rows::Units`, which hands out each one once and whose `unsafe impl Sync` is where that
+    argument is written down. Every output and rejection-map element the engine writes goes
+    through one function, `OutRow::write`, after it checks the pixel range and the element
+    size; rejection-map rows are `bool` rows, so every write to them is 0 or 1.
+    `reduce_frames` takes no contract on faith: `Trusted::borrowed` builds the same views from
+    its borrowed slices, without `unsafe`, after checking that the plan reaches only their
+    elements. Its element type is a `Sample`, a sealed trait (`f32`, `f64`, `u16`), so the
+    dtype the engine reads is the slices' own.
   * *Formal verification.* [Anneal](https://github.com/google/anneal) (0.2.0-alpha) was tried
     on the guard in front of that write (`OutRow::holds`). It does not apply yet: its stable
     profile admits pointer-free scalar code only (no raw pointers, slices, SIMD intrinsics or

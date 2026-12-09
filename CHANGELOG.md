@@ -66,8 +66,8 @@ First release of the production library, rebuilt from the `lanestat-proto` proto
   (row views that bounds-check before every access, handed to threads one disjoint unit at a
   time); 403 `unsafe` keywords became 61. Every write the engine makes to caller memory goes
   through one bounds-checked function, and `reduce_frames` builds its row views from borrowed
-  slices without `unsafe`. `Sample` is sealed: a type claiming another dtype (say a one-byte
-  `Sample` with `DTYPE = F64`) made safe code read out of bounds. Misaligned frames are
+  slices without `unsafe`. `Sample` is sealed, so no type can claim another dtype (a one-byte
+  `Sample` with `DTYPE = F64` would make safe code read out of bounds). Misaligned frames are
   staged rather than read in place. `rw_status_string` takes an `int32_t`, so an out-of-range
   code is no longer undefined. An `out=` that shares memory with the input (or with itself)
   is computed through a temporary in Python, and refused by the JavaScript and C entry

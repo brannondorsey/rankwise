@@ -403,7 +403,8 @@ impl OutRow<'_> {
     }
 
     /// Write `val(i)` to pixel `p + i` for every `i < n`, as an element of the row's dtype (`T`
-    /// must be its size). Panics if the pixels are outside the unit or `T` is the wrong size.
+    /// must be its size). Panics if the pixels are outside the unit or `T` is the wrong size; a
+    /// row that was not requested (null) takes no writes and checks nothing.
     /// The one write to caller memory: every output and rejection-map element goes through here.
     #[inline(always)]
     fn write<T: Pod>(&self, p: usize, n: usize, val: impl Fn(usize) -> T) {
@@ -476,7 +477,8 @@ impl OutRow<'_> {
     }
 
     /// Write flags to pixels `p .. p + v.len()` of a rejection-map row, as bytes 0 or 1 (so a
-    /// map of `bool`s stays valid). Panics if they are outside the unit.
+    /// map of `bool`s stays valid). Panics if they are outside the unit, or if this is not a
+    /// rejection-map (`bool`) row.
     #[inline(always)]
     pub fn put_mask(&self, p: usize, v: &[bool]) {
         assert!(self.dtype == DType::Bool, "not a rejection-map row");
