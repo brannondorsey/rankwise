@@ -4,7 +4,7 @@
 
 use crate::engine::{Job, Unit, MAXL};
 use crate::layout::{RawMask, RawOut, RawStack};
-use crate::simd::{lanes, Element, Vector};
+use crate::simd::{lanes, Element, Pod, Vector};
 use crate::spec::DType;
 use core::any::TypeId;
 use core::marker::PhantomData;
@@ -343,35 +343,45 @@ impl OutRow<'_> {
         off <= self.span && n <= self.span - off
     }
 
+    /// Write `val(i)` to pixel `p + i` for every `i < n`, as an element of the row's dtype (`T`
+    /// must be its size). Panics if the pixels are outside the unit or `T` is the wrong size.
+    /// The one write to caller memory: every output and rejection-map element goes through here.
+    #[inline(always)]
+    fn write<T: Pod>(&self, p: usize, n: usize, val: impl Fn(usize) -> T) {
+        if self.ptr.is_null() {
+            return;
+        }
+        assert!(size_of::<T>() == self.dtype.size() && self.holds(p, n), "pixels outside the unit");
+        let base = self.ptr.wrapping_offset(p as isize * self.ps);
+        macro_rules! strided {
+            ($step:expr) => {
+                for i in 0..n {
+                    // SAFETY: pixel p + i is in this unit (checked above), of a row `Trusted`
+                    // makes valid for writes of `dtype`, whose size `T` has (checked above);
+                    // only this unit's thread writes them (`Units`). Unaligned writes need no
+                    // alignment.
+                    unsafe { (base.wrapping_offset(i as isize * $step) as *mut T).write_unaligned(val(i)) };
+                }
+            };
+        }
+        // A constant stride for contiguous rows, so the loop vectorizes.
+        let sz = size_of::<T>() as isize;
+        if self.ps == sz {
+            strided!(sz)
+        } else {
+            strided!(self.ps)
+        }
+    }
+
     /// Write `vals[..lanes]` (exactly representable in the destination, or rounded once) to
     /// pixels `p .. p + lanes`. Panics if they are outside the unit.
     #[inline(always)]
     pub fn put(&self, p: usize, vals: &[f64; MAXL], lanes: usize) {
-        if self.ptr.is_null() {
-            return;
-        }
-        assert!(self.holds(p, lanes), "pixels outside the unit");
-        let (base, ps) = (self.ptr.wrapping_offset(p as isize * self.ps), self.ps);
+        let vals = &vals[..lanes];
         macro_rules! w {
-            ($t:ty, $conv:expr) => {{
-                macro_rules! strided {
-                    ($step:expr) => {
-                        for (i, &x) in vals[..lanes].iter().enumerate() {
-                            // SAFETY: pixel p + i is in this unit (checked above), of a row `Trusted`
-                            // makes valid for writes of this dtype, which only this unit's thread
-                            // writes (`Units`); unaligned writes need no alignment.
-                            unsafe { (base.wrapping_offset(i as isize * $step) as *mut $t).write_unaligned($conv(x)) };
-                        }
-                    };
-                }
-                // A constant stride for contiguous rows, so the loop vectorizes.
-                const SZ: isize = size_of::<$t>() as isize;
-                if ps == SZ {
-                    strided!(SZ)
-                } else {
-                    strided!(ps)
-                }
-            }};
+            ($t:ty, $conv:expr) => {
+                self.write::<$t>(p, vals.len(), |i| $conv(vals[i]))
+            };
         }
         match self.dtype {
             DType::F32 => w!(f32, |x: f64| x as f32),
@@ -393,27 +403,12 @@ impl OutRow<'_> {
     pub fn put_vec<V: Vector>(&self, p: usize, v: V, lanes_used: usize) -> bool {
         let same = (TypeId::of::<V::E>() == TypeId::of::<f32>() && self.dtype == DType::F32)
             || (TypeId::of::<V::E>() == TypeId::of::<f64>() && self.dtype == DType::F64);
-        let sz = size_of::<V::E>();
-        if !same || lanes_used != V::L || self.ps != sz as isize {
+        if !same || lanes_used != V::L || self.ps != size_of::<V::E>() as isize {
             return false;
         }
-        if self.ptr.is_null() {
-            return true;
-        }
-        assert!(self.holds(p, V::L), "pixels outside the unit");
         let src = [v];
         let src = lanes(&src);
-        // SAFETY: pixels p .. p + L are in this unit (checked above) and contiguous (the pixel
-        // stride is the element size), in a row `Trusted` makes valid for writes of this
-        // dtype, which is `V::E`; only this unit's thread writes them (`Units`). A byte copy
-        // needs no alignment.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.as_ptr() as *const u8,
-                self.ptr.wrapping_offset(p as isize * self.ps),
-                V::L * sz,
-            )
-        };
+        self.write(p, src.len(), |i| src[i]);
         true
     }
 
@@ -421,15 +416,7 @@ impl OutRow<'_> {
     /// they are outside the unit.
     #[inline(always)]
     pub fn put_u8(&self, p: usize, v: &[u8]) {
-        if self.ptr.is_null() {
-            return;
-        }
-        assert!(self.dtype == DType::U8 && self.holds(p, v.len()), "pixels outside the unit");
-        let base = self.ptr.wrapping_offset(p as isize * self.ps);
-        for (i, &x) in v.iter().enumerate() {
-            // SAFETY: pixel p + i is in this unit (checked above), of a byte row `Trusted` makes
-            // valid for writes, which only this unit's thread writes (`Units`).
-            unsafe { *base.wrapping_offset(i as isize * self.ps) = x };
-        }
+        assert!(self.dtype == DType::U8, "not a byte row");
+        self.write(p, v.len(), |i| v[i])
     }
 }

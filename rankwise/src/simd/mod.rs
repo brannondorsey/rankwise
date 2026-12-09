@@ -88,7 +88,7 @@ macro_rules! pod {
         $(unsafe impl Pod for $t {})*
     };
 }
-pod!(u8, u16, i16, u32, i32, u64, f32, f64);
+pod!(u8, u16, i16, u32, i32, u64, i64, f32, f64);
 // SAFETY: an array of plain data has no padding between or after its elements.
 unsafe impl<T: Pod, const N: usize> Pod for [T; N] {}
 #[cfg(target_arch = "x86_64")]
