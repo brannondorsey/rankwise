@@ -96,7 +96,19 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
     back into a pointer, so Miri's strict-provenance mode applies). `Trusted` is neither
     `Copy`, `Send` nor `Sync`: `Trusted::units` checks that the units are disjoint, and
     threads take units and their views from the resulting `rows::Units`, which hands out each
-    one once and whose `unsafe impl Sync` is where that argument is written down.
+    one once and whose `unsafe impl Sync` is where that argument is written down. Every output
+    and rejection-map element is written by one function, `OutRow::write`, after it checks the
+    pixel range and the element size; rejection maps are written from `bool`s, so they hold
+    only 0 or 1. `reduce_frames` takes no contract on faith: `Trusted::borrowed` builds the
+    same views from its borrowed slices, without `unsafe`, after checking that the plan
+    reaches only their elements.
+  * *Formal verification.* [Anneal](https://github.com/google/anneal) (0.2.0-alpha) was tried
+    on the guard in front of that write (`OutRow::holds`). It does not apply yet: its stable
+    profile admits pointer-free scalar code only (no raw pointers, slices, SIMD intrinsics or
+    FFI, which is every `unsafe` here), its automation needs call-free bodies (`wrapping_sub`
+    is a call), and the call-free rewrite of the guard is not proved by the automatic checker
+    (`autoVerifyAcyclic` returns false) and runs out of memory as a symbolic-execution `rfl`.
+    Miri remains the check for the `unsafe` code.
 * The ISA is chosen per call: an explicit request, else `rankwise.set_isa()` /
   `rw_set_isa()`, else the `RANKWISE_ISA` environment variable (`scalar`, `avx2`, `avx512`,
   `neon`, `auto`), else the fastest the CPU supports (`is_x86_feature_detected!`). The test

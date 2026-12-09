@@ -304,6 +304,40 @@ fn clip_writes_strided_rejection_map() {
     }
 }
 
+/// The safe frame-list API, whose caller-memory view comes from the borrows themselves
+/// (`Trusted::borrowed`): a clip writing all three outputs and a `bool` rejection map, read
+/// directly and staged, on two threads; and `u16` frames into a float64 median.
+#[test]
+fn frame_list_api() {
+    let (n, npix) = (7usize, 45usize);
+    let x = |k: usize, p: usize| if k == 3 { 1e6 } else { (k + p % 3) as f32 };
+    let data: Vec<Vec<f32>> = (0..n).map(|k| (0..npix).map(|p| x(k, p)).collect()).collect();
+    let frames: Vec<&[f32]> = data.iter().map(|f| f.as_slice()).collect();
+    for staging in [Staging::Auto, Staging::Always] {
+        let (mut val, mut lo, mut hi) = (vec![0f32; npix], vec![-1i64; npix], vec![-1i64; npix]);
+        let mut maps = vec![vec![true; npix]; n];
+        let mut mrefs: Vec<&mut [bool]> = maps.iter_mut().map(|m| m.as_mut_slice()).collect();
+        let mut outs = [Out::F32(&mut val), Out::I64(&mut lo), Out::I64(&mut hi)];
+        let op = Op::Clip(Clip::sigma(2.0, 2.0));
+        reduce_frames(&frames, &op, &mut outs, Some(&mut mrefs), &opts(2, staging)).unwrap();
+        for p in 0..npix {
+            let kept: f64 = (0..n).filter(|&k| k != 3).map(|k| x(k, p) as f64).sum();
+            assert_eq!(val[p], (kept / (n - 1) as f64) as f32, "{staging:?} pixel {p}");
+            assert_eq!((lo[p], hi[p]), (0, 1), "{staging:?} pixel {p}");
+            for (k, m) in maps.iter().enumerate() {
+                assert_eq!(m[p], k == 3, "{staging:?} frame {k} pixel {p}");
+            }
+        }
+    }
+    let data: Vec<Vec<u16>> = (0..n).map(|k| (0..npix).map(|p| value(k, p) as u16).collect()).collect();
+    let frames: Vec<&[u16]> = data.iter().map(|f| f.as_slice()).collect();
+    let mut med = vec![0f64; npix];
+    reduce_frames(&frames, &Op::Median, &mut [Out::F64(&mut med)], None, &opts(2, Staging::Auto)).unwrap();
+    for (p, &v) in med.iter().enumerate() {
+        assert_eq!(v, median_at(n, p, value), "u16 pixel {p}");
+    }
+}
+
 /// A 2-D stack read backwards on both axes into a Fortran-order output, so its three rows stay
 /// separate units, shared by two threads (Miri's race detector sees every access).
 #[test]
