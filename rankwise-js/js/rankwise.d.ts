@@ -130,6 +130,8 @@ export class Rankwise {
   /** Why `init()` did not use the native addon when it fell back to WebAssembly; else null. */
   fallbackReason: string | null;
   readonly version: string;
+  /** Deepest stack a call reduces (65,535). The native backend takes at most 8,190 arrays per
+   * call, so deeper stacks go in as one array with a `shape`. */
   readonly maxFrames: number;
   /** The ISA calls use now. */
   readonly isa: Isa;

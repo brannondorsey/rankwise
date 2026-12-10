@@ -42,7 +42,7 @@ test("the WebAssembly entry picks the SIMD build and caches it", async () => {
   assert.deepEqual(a.availableIsas(), simdSupported() ? ["simd128", "scalar"] : ["scalar"]);
   assert.equal(a.isa, a.availableIsas()[0]);
   assert.match(a.version, /^\d+\.\d+\.\d+$/);
-  assert.equal(a.maxFrames, 512);
+  assert.equal(a.maxFrames, 65535);
   await assert.rejects(wasmEntry.init({ backend: "native" }), /Node, Bun and Deno/);
 });
 
@@ -149,6 +149,13 @@ shared("an output that shares memory with the input is refused", (rw) => {
   stack.free();
 });
 
+shared("a stack deeper than 8,190 frames goes in as one array", (rw) => {
+  // frame k holds k + i at pixel i: the median of 9,001 frames is frame 4,500's value
+  const n = 9001;
+  const x = Float32Array.from({ length: n * 3 }, (_, j) => Math.floor(j / 3) + (j % 3));
+  assert.deepEqual(rw.median(x, { shape: [n, 3] }), Float32Array.of(4500, 4501, 4502));
+});
+
 shared("errors carry a kind and leave the instance usable", async (rw) => {
   const x = frames(5, 10, (k, i) => k + i);
   assert.throws(() => rw.quantile(x, 1.5), RangeError);
@@ -162,7 +169,8 @@ shared("errors carry a kind and leave the instance usable", async (rw) => {
     (e) => e instanceof RankwiseError && e.kind === "param" && /rank 7 out of range/.test(e.message),
   );
   assert.throws(
-    () => rw.median(frames(513, 4, () => 0)),
+    // one array: the native backend refuses lists of more than 8,190 arrays before the depth
+    () => rw.median(new Float32Array(rw.maxFrames + 1), { shape: [rw.maxFrames + 1, 1] }),
     (e) => e instanceof RankwiseError && e.kind === "depth",
   );
   assert.deepEqual(rw.min(x), Float32Array.from({ length: 10 }, (_, i) => i));
