@@ -1,10 +1,12 @@
 //! Caller memory. This module is the only place the engine reads inputs or writes outputs
-//! through raw pointers: [`Trusted`] carries `reduce_raw`'s safety contract for one job, and
-//! the row views made from it check every index against the row length before touching memory.
+//! through raw pointers: [`Trusted`] carries `reduce_raw`'s safety contract for one job (or,
+//! for `reduce_frames`, what its borrows guarantee), and the row views made from it check
+//! every index against the row length before touching memory.
 
 use crate::engine::{Job, Unit, MAXL};
+use crate::frames::{Out, Sample};
 use crate::layout::{RawMask, RawOut, RawStack};
-use crate::simd::{lanes, Element, Vector};
+use crate::simd::{lanes, Element, Pod, Vector};
 use crate::spec::DType;
 use core::any::TypeId;
 use core::marker::PhantomData;
@@ -13,8 +15,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// A job and the caller memory it may access: every frame, output and rejection-map address
 /// is valid as [`crate::reduce_raw`] requires, for `'a`. The addresses stay pointers (with
-/// their provenance) from the caller's [`RawStack`], [`RawOut`]s and [`RawMask`] to every read
-/// and write; no integer is ever turned back into a pointer.
+/// their provenance) from the caller's [`RawStack`], [`RawOut`]s and [`RawMask`] (or borrowed
+/// slices: [`Trusted::borrowed`]) to every read and write; no integer is ever turned back into
+/// a pointer.
 ///
 /// Neither `Copy`, `Send` nor `Sync`: views of its memory come only from [`Trusted::units`],
 /// which hands each of a set of disjoint units to one thread, so no two threads write the same
@@ -49,6 +52,53 @@ impl<'a> Trusted<'a> {
         Trusted { job, frames: stack.frames.to_vec(), outs: outs.iter().map(|o| (o.ptr, o.dtype)).collect(), mask }
     }
 
+    /// [`Trusted::new`] for borrowed buffers, without `unsafe`: the borrows keep every buffer
+    /// valid for `'a`, the frames unwritten and the outputs and rejection map unaliased, and this
+    /// checks that `job`'s layout reaches only their elements: one row (every row offset is 0) of
+    /// `npix` pixels, one element apart, no more pixels than any buffer holds. Frames are read
+    /// as `job.in_dtype`, which must be `T`'s (`Sample` is sealed to types that are exactly
+    /// their dtype's bytes). Rejection-map rows are `bool` rows, written only with 0 or 1.
+    /// Panics if `job` was planned for another layout.
+    pub fn borrowed<T: Sample>(
+        job: &'a Job,
+        frames: &[&'a [T]],
+        outs: &'a mut [Out<'_>],
+        mask: Option<&'a mut [&'_ mut [bool]]>,
+    ) -> Self {
+        let sp = &job.space;
+        let reaches = |len: usize, ps: isize, size: usize| {
+            sp.rows() == 1 && sp.npix <= len && (sp.npix <= 1 || ps == size as isize)
+        };
+        assert!(
+            job.n == frames.len()
+                && job.in_dtype == T::DTYPE
+                && size_of::<T>() == job.in_dtype.size()
+                && frames.iter().all(|f| reaches(f.len(), sp.in_ps, job.in_dtype.size()))
+                && outs.len() == sp.out_ps.len(),
+            "job planned for other buffers"
+        );
+        let outs = outs
+            .iter_mut()
+            .zip(&sp.out_ps)
+            .map(|(o, &ps)| {
+                let (r, len) = o.raw();
+                assert!(len.is_none_or(|l| reaches(l, ps, r.dtype.size())), "job planned for other buffers");
+                (r.ptr, r.dtype)
+            })
+            .collect();
+        let mask = match mask {
+            None => vec![],
+            Some(m) => {
+                assert!(
+                    m.len() == job.n && m.iter().all(|s| reaches(s.len(), sp.mask_ps, 1)),
+                    "job planned for other buffers"
+                );
+                m.iter_mut().map(|s| s.as_mut_ptr() as *mut u8).collect()
+            }
+        };
+        Trusted { job, frames: frames.iter().map(|f| f.as_ptr() as *const u8).collect(), outs, mask }
+    }
+
     /// The work queue of units `us`, from which any number of threads take units and their
     /// views. Panics unless the units are disjoint (no pixel of a row in two of them).
     pub fn units(self, us: Vec<Unit>) -> Units<'a> {
@@ -68,7 +118,8 @@ impl<'a> Trusted<'a> {
 
 /// Units of a [`Trusted`] job, each handed out once, on whichever thread asks. Units are
 /// disjoint and each one's views write only its own pixels (outputs overlap nothing:
-/// [`Trusted::new`]), so threads sharing the queue never write the same element.
+/// [`Trusted::new`]'s contract, or [`Trusted::borrowed`]'s borrows and one-element pixel step),
+/// so threads sharing the queue never write the same element.
 pub(crate) struct Units<'a> {
     mem: Trusted<'a>,
     us: Vec<Unit>,
@@ -79,7 +130,8 @@ pub(crate) struct Units<'a> {
 // unit out once (an atomic counter). Views are made on the thread that takes the unit and stay
 // there (raw pointers: not `Send`); they read frames nobody writes and write only their own
 // unit's pixels, which no other unit's views touch (`Trusted::units` checks the units are
-// disjoint; `Trusted::new`'s contract, that written memory overlaps nothing else). So threads
+// disjoint; `Trusted::new`'s contract, or `Trusted::borrowed`'s exclusive borrows and
+// one-element pixel step, that written memory overlaps nothing else). So threads
 // sharing a `Units` never race. (Raw pointers make it `!Sync` by default; this is the one
 // place that is undone.)
 unsafe impl Sync for Units<'_> {}
@@ -144,7 +196,8 @@ fn unit_io<'a>(mem: &Trusted<'a>, u: Unit) -> RowIo<'a> {
             .iter()
             .map(|&a| OutRow {
                 ptr: a.wrapping_offset(mask_off),
-                dtype: DType::U8,
+                // bool, not u8: `put` then writes 0 or 1 too, so the map stays valid `bool`s
+                dtype: DType::Bool,
                 ps: job.space.mask_ps,
                 lo,
                 span: hi - lo,
@@ -166,7 +219,7 @@ impl core::ops::Deref for Trusted<'_> {
 pub(crate) struct RowIo<'a> {
     pub frames: InRows<'a>,
     pub outs: Vec<OutRow<'a>>,
-    /// One per frame (rejection map), `u8` elements.
+    /// One per frame (rejection map): `bool` rows (bytes 0 or 1, whatever the map's dtype).
     pub mask: Vec<OutRow<'a>>,
 }
 
@@ -327,7 +380,8 @@ impl<'a, E: Element> Frames<'a, E> {
 #[derive(Clone, Copy)]
 pub(crate) struct OutRow<'a> {
     ptr: *mut u8,
-    pub dtype: DType,
+    // private: `write` trusts it to be the row's element type
+    dtype: DType,
     ps: isize,
     /// The unit's pixels: `lo .. lo + span`.
     lo: usize,
@@ -336,6 +390,11 @@ pub(crate) struct OutRow<'a> {
 }
 
 impl OutRow<'_> {
+    /// The row's element type.
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
     /// Whether pixels `p .. p + n` are in this unit (two compares).
     #[inline(always)]
     fn holds(&self, p: usize, n: usize) -> bool {
@@ -343,35 +402,50 @@ impl OutRow<'_> {
         off <= self.span && n <= self.span - off
     }
 
+    /// Write `val(i)` to pixel `p + i` for every `i < n`, as an element of the row's dtype (`T`
+    /// must be its size). Panics if the pixels are outside the unit or `T` is the wrong size; a
+    /// row that was not requested (null) takes no writes and checks nothing.
+    /// The one write to caller memory: every output and rejection-map element goes through here.
+    #[inline(always)]
+    fn write<T: Pod>(&self, p: usize, n: usize, val: impl Fn(usize) -> T) {
+        if self.ptr.is_null() {
+            return;
+        }
+        assert!(
+            size_of::<T>() == self.dtype.size() && self.holds(p, n),
+            "pixels outside the unit, or the wrong element size"
+        );
+        let base = self.ptr.wrapping_offset(p as isize * self.ps);
+        macro_rules! strided {
+            ($step:expr) => {
+                for i in 0..n {
+                    let v = val(i);
+                    // SAFETY: pixel p + i is in this unit (checked above), of a row `Trusted`
+                    // makes valid for writes of `dtype`, whose size `T` has (checked above);
+                    // only this unit's thread writes them (`Units`). Unaligned writes need no
+                    // alignment.
+                    unsafe { (base.wrapping_offset(i as isize * $step) as *mut T).write_unaligned(v) };
+                }
+            };
+        }
+        // A constant stride for contiguous rows, so the loop vectorizes.
+        let sz = size_of::<T>() as isize;
+        if self.ps == sz {
+            strided!(sz)
+        } else {
+            strided!(self.ps)
+        }
+    }
+
     /// Write `vals[..lanes]` (exactly representable in the destination, or rounded once) to
     /// pixels `p .. p + lanes`. Panics if they are outside the unit.
     #[inline(always)]
     pub fn put(&self, p: usize, vals: &[f64; MAXL], lanes: usize) {
-        if self.ptr.is_null() {
-            return;
-        }
-        assert!(self.holds(p, lanes), "pixels outside the unit");
-        let (base, ps) = (self.ptr.wrapping_offset(p as isize * self.ps), self.ps);
+        let vals = &vals[..lanes];
         macro_rules! w {
-            ($t:ty, $conv:expr) => {{
-                macro_rules! strided {
-                    ($step:expr) => {
-                        for (i, &x) in vals[..lanes].iter().enumerate() {
-                            // SAFETY: pixel p + i is in this unit (checked above), of a row `Trusted`
-                            // makes valid for writes of this dtype, which only this unit's thread
-                            // writes (`Units`); unaligned writes need no alignment.
-                            unsafe { (base.wrapping_offset(i as isize * $step) as *mut $t).write_unaligned($conv(x)) };
-                        }
-                    };
-                }
-                // A constant stride for contiguous rows, so the loop vectorizes.
-                const SZ: isize = size_of::<$t>() as isize;
-                if ps == SZ {
-                    strided!(SZ)
-                } else {
-                    strided!(ps)
-                }
-            }};
+            ($t:ty, $conv:expr) => {
+                self.write::<$t>(p, vals.len(), |i| $conv(vals[i]))
+            };
         }
         match self.dtype {
             DType::F32 => w!(f32, |x: f64| x as f32),
@@ -393,43 +467,21 @@ impl OutRow<'_> {
     pub fn put_vec<V: Vector>(&self, p: usize, v: V, lanes_used: usize) -> bool {
         let same = (TypeId::of::<V::E>() == TypeId::of::<f32>() && self.dtype == DType::F32)
             || (TypeId::of::<V::E>() == TypeId::of::<f64>() && self.dtype == DType::F64);
-        let sz = size_of::<V::E>();
-        if !same || lanes_used != V::L || self.ps != sz as isize {
+        if !same || lanes_used != V::L || self.ps != size_of::<V::E>() as isize {
             return false;
         }
-        if self.ptr.is_null() {
-            return true;
-        }
-        assert!(self.holds(p, V::L), "pixels outside the unit");
         let src = [v];
         let src = lanes(&src);
-        // SAFETY: pixels p .. p + L are in this unit (checked above) and contiguous (the pixel
-        // stride is the element size), in a row `Trusted` makes valid for writes of this
-        // dtype, which is `V::E`; only this unit's thread writes them (`Units`). A byte copy
-        // needs no alignment.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                src.as_ptr() as *const u8,
-                self.ptr.wrapping_offset(p as isize * self.ps),
-                V::L * sz,
-            )
-        };
+        self.write(p, src.len(), |i| src[i]);
         true
     }
 
-    /// Write bytes to pixels `p .. p + v.len()` of a `u8` row (the rejection map). Panics if
-    /// they are outside the unit.
+    /// Write flags to pixels `p .. p + v.len()` of a rejection-map row, as bytes 0 or 1 (so a
+    /// map of `bool`s stays valid). Panics if they are outside the unit, or if this is not a
+    /// rejection-map (`bool`) row.
     #[inline(always)]
-    pub fn put_u8(&self, p: usize, v: &[u8]) {
-        if self.ptr.is_null() {
-            return;
-        }
-        assert!(self.dtype == DType::U8 && self.holds(p, v.len()), "pixels outside the unit");
-        let base = self.ptr.wrapping_offset(p as isize * self.ps);
-        for (i, &x) in v.iter().enumerate() {
-            // SAFETY: pixel p + i is in this unit (checked above), of a byte row `Trusted` makes
-            // valid for writes, which only this unit's thread writes (`Units`).
-            unsafe { *base.wrapping_offset(i as isize * self.ps) = x };
-        }
+    pub fn put_mask(&self, p: usize, v: &[bool]) {
+        assert!(self.dtype == DType::Bool, "not a rejection-map row");
+        self.write(p, v.len(), |i| v[i] as u8)
     }
 }
