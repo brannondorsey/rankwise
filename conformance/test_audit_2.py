@@ -120,3 +120,27 @@ def test_nanmedian_one_d_validates_like_the_general_path():
         warnings.simplefilter("ignore", RuntimeWarning)
         got = rw.nanmedian(np.full(3, np.nan, ">f4"))
     assert type(got) is np.float32 and np.isnan(got)
+
+
+def test_uint8_outputs_hold_values(isa):
+    # uint8 outputs were written as truth values (x != 0), so out=uint8 gave 0/1 and
+    # uint8 reject counts read as 1 wherever anything was rejected.
+    rng = np.random.default_rng(3)
+    a = rng.integers(0, 256, size=(9, 40), dtype=np.uint8)
+    out = np.empty(40, np.uint8)
+    for f, g in ((rw.max, np.max), (rw.min, np.min), (rw.ptp, np.ptp)):
+        f(a, axis=0, out=out)
+        identical(out, g(a, axis=0))
+    rw.median(a.astype(np.float32), axis=0, out=out)
+    identical(out, np.median(a, axis=0, out=np.empty(40, np.uint8)))
+    o = np.empty((2, 40), np.uint8)
+    rw.select_ranks(a, [1, 7], axis=0, out=o)
+    identical(o, np.sort(a, axis=0)[[1, 7]])
+    x = rng.normal(size=(31, 40)).astype(np.float32)
+    x[:2] += 1e4
+    lo8, hi8 = np.empty(40, np.uint8), np.empty(40, np.uint8)
+    _, lo, hi = rw.sigma_clip_mean(x, return_counts=True)
+    rw.sigma_clip_mean(x, low=lo8, high=hi8)
+    identical(lo8, lo.astype(np.uint8))
+    identical(hi8, hi.astype(np.uint8))
+    assert (hi8 == 2).all()

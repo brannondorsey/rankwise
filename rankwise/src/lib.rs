@@ -18,6 +18,9 @@
 //! assert_eq!(master[0], 15.0);
 //! ```
 
+// Every unsafe operation sits in its own `unsafe` block with a `// SAFETY:` comment, even
+// inside `unsafe fn`s.
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 #![allow(
     clippy::missing_safety_doc,
     clippy::needless_range_loop,
@@ -29,6 +32,8 @@
 
 mod arch;
 mod clip;
+#[cfg(debug_assertions)]
+mod contract;
 mod engine;
 mod error;
 mod frames;
@@ -38,6 +43,7 @@ mod net;
 pub mod netgen;
 mod plan;
 pub mod quantile;
+mod rows;
 pub mod simd;
 mod spec;
 mod wquant;

@@ -81,14 +81,14 @@ def main():
     if sw:
         out += ["## Stack depth sweep: 1024 × 1024 float32", "", picture("bench_sweep", "Depth sweep"), "",
                 "| Frames | rankwise median | rankwise σ-clip | reducers median | imcombiners median | reducers σ-clip | "
-                "imcombiners σ-clip | NumPy median | median speedup | σ-clip speedup |",
-                "|---|---|---|---|---|---|---|---|---|---|"]
+                "imcombiners σ-clip | NumPy median | NumPy σ-clip | median speedup | σ-clip speedup |",
+                "|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in sw["rows"]:
             ms = min(r["reducers_median"], r["imcombiners_median"]) / r["rankwise_median"]
             ss = min(r["reducers_sigclip"], r["imcombiners_sigclip"]) / r["rankwise_sigclip"]
             out.append(f"| {r['n']} | {r['rankwise_median']:.1f} | {r['rankwise_sigclip']:.1f} | {r['reducers_median']:.0f} | "
                        f"{r['imcombiners_median']:.0f} | {r['reducers_sigclip']:.0f} | {r['imcombiners_sigclip']:.0f} | "
-                       f"{r['numpy_median']:.0f} | {ms:.1f}× | {ss:.1f}× |")
+                       f"{r['numpy_median']:.0f} | {r['numpy_sigclip']:.0f} | {ms:.1f}× | {ss:.1f}× |")
         out += ["", "ns per output pixel, one core, AVX-512. Speedup is against the faster of reducers and imcombiners.", ""]
     ens = load("ensemble_31x721x1440")
     if ens:

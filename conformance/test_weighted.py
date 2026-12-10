@@ -201,3 +201,16 @@ def test_review_regressions(isa):
     wm = np.random.default_rng(4).random(z.shape)
     identical(rw.quantile(z, [0.2, 0.7], axis=1, method=IC, weights=wm),
               np.quantile(z, [0.2, 0.7], axis=1, method=IC, weights=wm))
+
+
+def test_out_sharing_the_weight_map():
+    """An ``out=`` that shares memory with the weight map is computed through a temporary
+    (threads read the weights while others write outputs), so the result is NumPy's."""
+    rng = np.random.default_rng(7)
+    a = rng.random((9, 40, 30), dtype=np.float32)
+    w = rng.random((9, 40, 30)).astype(np.float32)
+    want = np.quantile(a, 0.3, axis=0, method=IC, weights=w)
+    w2 = w.copy()
+    r = rw.quantile(a, 0.3, axis=0, method=IC, weights=w2, out=w2[0])
+    assert r is not None and np.shares_memory(r, w2)
+    identical(r, want)

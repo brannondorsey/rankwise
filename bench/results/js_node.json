@@ -1,0 +1,264 @@
+{
+ "runtime": "Node v22.23.5",
+ "native": {
+  "build": "linux-x64-gnu",
+  "isa": "avx512"
+ },
+ "quick": false,
+ "date": "2026-11-29T17:31:05.823Z",
+ "arch": "x64",
+ "results": [
+  {
+   "key": "median",
+   "title": "Median of 31 frames",
+   "detail": "31 × 1024×1024 float32, like stacking registered subs (bench/astro.py)",
+   "n": 31,
+   "npix": 1048576,
+   "rows": [
+    {
+     "tool": "rankwise native (avx512)",
+     "ms": 13.53742299999999,
+     "check": "identical",
+     "vsFastestJs": 50.50663549480579
+    },
+    {
+     "tool": "rankwise wasm simd128",
+     "ms": 49.2989070000001,
+     "check": "identical",
+     "vsFastestJs": 13.869063851658991
+    },
+    {
+     "tool": "rankwise wasm simd128, zero-copy",
+     "ms": 42.819275999999945,
+     "check": "identical",
+     "vsFastestJs": 15.967801253809164
+    },
+    {
+     "tool": "rankwise wasm portable",
+     "ms": 1129.8175150000002,
+     "check": "identical",
+     "vsFastestJs": 0.6051682505559313
+    },
+    {
+     "tool": "JS quickselect (hand-written)",
+     "ms": 683.7296889999998,
+     "check": "identical",
+     "vsFastestJs": 1
+    },
+    {
+     "tool": "JS TypedArray.sort per pixel",
+     "ms": 915.6029070000004,
+     "check": "identical",
+     "vsFastestJs": 0.7467535148400304
+    },
+    {
+     "tool": "d3-array median per pixel",
+     "ms": 4536.135111,
+     "check": "identical",
+     "vsFastestJs": 0.15072956873395912
+    }
+   ]
+  },
+  {
+   "key": "clip",
+   "title": "Sigma-clipped mean of 31 frames",
+   "detail": "31 × 1024×1024 float32, 3σ, 5 iterations, astropy's decisions",
+   "n": 31,
+   "npix": 1048576,
+   "rows": [
+    {
+     "tool": "rankwise native (avx512)",
+     "ms": 40.22464599999876,
+     "check": "same rejections, mean within 0.0e+0",
+     "vsFastestJs": 27.75226486766433
+    },
+    {
+     "tool": "rankwise wasm simd128",
+     "ms": 173.42291399999885,
+     "check": "same rejections, mean within 0.0e+0",
+     "vsFastestJs": 6.4370099905022204
+    },
+    {
+     "tool": "rankwise wasm simd128, zero-copy",
+     "ms": 169.82271599999876,
+     "check": "same rejections, mean within 0.0e+0",
+     "vsFastestJs": 6.573472950462105
+    },
+    {
+     "tool": "rankwise wasm portable",
+     "ms": 1622.2276010000023,
+     "check": "same rejections, mean within 0.0e+0",
+     "vsFastestJs": 0.6881432847720351
+    },
+    {
+     "tool": "JS sort + astropy iteration",
+     "ms": 1116.32503,
+     "check": "same rejections, mean within 0.0e+0",
+     "vsFastestJs": 1
+    }
+   ]
+  },
+  {
+   "key": "quantiles",
+   "title": "p10 / p50 / p90 of a 31-member ensemble",
+   "detail": "31 × 721×1440 float32 (a 0.25° global grid, as bench/ensemble.py), q as a list: float64 like np.quantile",
+   "n": 31,
+   "npix": 1038240,
+   "rows": [
+    {
+     "tool": "rankwise native (avx512)",
+     "ms": 24.47851400000218,
+     "check": "identical",
+     "vsFastestJs": 36.793329039496435
+    },
+    {
+     "tool": "rankwise wasm simd128",
+     "ms": 62.78168700000242,
+     "check": "identical",
+     "vsFastestJs": 14.345680452963384
+    },
+    {
+     "tool": "rankwise wasm simd128, zero-copy",
+     "ms": 53.22711599999457,
+     "check": "identical",
+     "vsFastestJs": 16.92081194104321
+    },
+    {
+     "tool": "rankwise wasm portable",
+     "ms": 1167.7712939999983,
+     "check": "identical",
+     "vsFastestJs": 0.7712520633342451
+    },
+    {
+     "tool": "JS TypedArray.sort per cell",
+     "ms": 900.6460200000001,
+     "check": "identical",
+     "vsFastestJs": 1
+    },
+    {
+     "tool": "d3-array quantile per cell",
+     "ms": 13522.417400000006,
+     "check": "identical",
+     "vsFastestJs": 0.06660392098235333
+    }
+   ]
+  },
+  {
+   "key": "nodata",
+   "title": "Cloud-free median of 90 uint16 scenes",
+   "detail": "90 × 512×512 uint16, 65% nodata (= 0), as bench/landsat.py",
+   "n": 90,
+   "npix": 262144,
+   "rows": [
+    {
+     "tool": "rankwise native (avx512)",
+     "ms": 22.8872709999996,
+     "check": "identical",
+     "vsFastestJs": 19.502671200948352
+    },
+    {
+     "tool": "rankwise wasm simd128",
+     "ms": 37.50892000000749,
+     "check": "identical",
+     "vsFastestJs": 11.900180570379085
+    },
+    {
+     "tool": "rankwise wasm simd128, zero-copy",
+     "ms": 35.885900000008405,
+     "check": "identical",
+     "vsFastestJs": 12.438392822804726
+    },
+    {
+     "tool": "rankwise wasm portable",
+     "ms": 375.24734499999613,
+     "check": "identical",
+     "vsFastestJs": 1.189516533421435
+    },
+    {
+     "tool": "JS filter + quickselect",
+     "ms": 446.36292099999264,
+     "check": "identical",
+     "vsFastestJs": 1
+    }
+   ]
+  },
+  {
+   "key": "depth",
+   "title": "Median by stack depth",
+   "rows": [
+    {
+     "n": 4,
+     "npix": 8388608,
+     "native": 23.55662799999118,
+     "simd": 98.4540110000089,
+     "portable": 457.16249600000447,
+     "jsSelect": 612.6976460000005,
+     "check": "identical, native identical"
+    },
+    {
+     "n": 8,
+     "npix": 4194304,
+     "native": 12.735740000003716,
+     "simd": 57.56381099999999,
+     "portable": 585.6228600000031,
+     "jsSelect": 842.9330979999941,
+     "check": "identical, native identical"
+    },
+    {
+     "n": 16,
+     "npix": 2097152,
+     "native": 12.404447999986587,
+     "simd": 46.42988100000366,
+     "portable": 845.2035659999965,
+     "jsSelect": 1036.468519999995,
+     "check": "identical, native identical"
+    },
+    {
+     "n": 31,
+     "npix": 1082368,
+     "native": 11.90456300000369,
+     "simd": 49.78122199999052,
+     "portable": 1177.197444999998,
+     "jsSelect": 923.1776900000114,
+     "check": "identical, native identical"
+    },
+    {
+     "n": 64,
+     "npix": 524288,
+     "native": 23.067462000006344,
+     "simd": 69.5254719999939,
+     "portable": 1559.9824890000018,
+     "jsSelect": 1017.1424690000131,
+     "check": "identical, native identical"
+    },
+    {
+     "n": 127,
+     "npix": 264192,
+     "native": 25.15694600000279,
+     "simd": 106.43301700000302,
+     "portable": 2017.2324840000074,
+     "jsSelect": 900.6977649999899,
+     "check": "identical, native identical"
+    },
+    {
+     "n": 255,
+     "npix": 131584,
+     "native": 42.534075999981724,
+     "simd": 129.4504040000029,
+     "portable": 2529.1046219999844,
+     "jsSelect": 905.4618790000095,
+     "check": "identical, native identical"
+    },
+    {
+     "n": 511,
+     "npix": 65664,
+     "native": 48.11667000001762,
+     "simd": 180.654915000021,
+     "portable": 3021.2440010000137,
+     "jsSelect": 915.342930999992,
+     "check": "identical, native identical"
+    }
+   ]
+  }
+ ]
+}

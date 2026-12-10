@@ -2,7 +2,9 @@
 //!
 //! Every function takes `n` frame pointers of `npix` contiguous values each (one per frame,
 //! no copies), writes into caller-owned outputs and returns an [`rw_status`]. Inputs are
-//! validated before any kernel runs; no Rust panic ever crosses the boundary.
+//! validated before any kernel runs; no Rust panic ever crosses the boundary. Outputs (and
+//! rejection-map frames) must not overlap the frames or each other: such calls return
+//! `RW_ERR_PARAM`, since threads read frames while others write.
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
@@ -22,7 +24,7 @@ pub enum rw_status {
     RW_ERR_DEPTH = 1,
     /// Sizes disagree.
     RW_ERR_SHAPE = 2,
-    /// A parameter is out of range.
+    /// A parameter is out of range, or an output overlaps a frame or another output.
     RW_ERR_PARAM = 3,
     /// Unsupported dtype for this operation.
     RW_ERR_DTYPE = 4,
@@ -147,6 +149,22 @@ unsafe fn run(
     mask: Option<*const *mut u8>,
     o: &Options,
 ) -> rw_status {
+    run_weighted(dtype, frames, n, npix, op, outs, mask, None, o)
+}
+
+/// [`run`], with a weight map: `n` frames of `npix` contiguous values of `wmap.1`, read like
+/// the input (weighted quantiles).
+unsafe fn run_weighted(
+    dtype: DType,
+    frames: *const *const u8,
+    n: usize,
+    npix: usize,
+    op: &Op,
+    outs: &[(*mut u8, DType)],
+    mask: Option<*const *mut u8>,
+    wmap: Option<(*const *const u8, DType)>,
+    o: &Options,
+) -> rw_status {
     if frames.is_null() {
         return rw_status::RW_ERR_NULL;
     }
@@ -177,7 +195,38 @@ unsafe fn run(
         }
         _ => None,
     };
-    match reduce_raw(&stack, op, &raw, mref, o) {
+    let wfr: &[*const u8] = match wmap {
+        Some((w, _)) if w.is_null() => return rw_status::RW_ERR_NULL,
+        Some((w, _)) => std::slice::from_raw_parts(w, n),
+        None => &[],
+    };
+    if wfr.iter().any(|p| p.is_null()) {
+        return rw_status::RW_ERR_NULL;
+    }
+    let wstr = [wmap.map_or(0, |(_, d)| d.size() as isize)];
+    let wst = wmap.map(|(_, d)| RawStack { dtype: d, frames: wfr, shape: &shape, strides: &wstr });
+    // Every region here is contiguous: refuse a write region that overlaps a frame (or a
+    // weight-map frame) or an earlier write region (threads read frames while others write
+    // outputs).
+    let span = |p: *const u8, bytes: usize| (p as usize, (p as usize).wrapping_add(bytes));
+    let mut reads: Vec<(usize, usize)> = fr.iter().map(|&p| span(p, npix * dtype.size())).collect();
+    if let Some((_, d)) = wmap {
+        reads.extend(wfr.iter().map(|&p| span(p, npix * d.size())));
+    }
+    let mut writes: Vec<(usize, usize)> = Vec::new();
+    let mask_frames = mref.map_or(&[][..], |m| m.frames);
+    let regions = outs.iter().filter(|(p, _)| !p.is_null()).map(|&(p, d)| span(p, npix * d.size()));
+    for w in regions.chain(mask_frames.iter().map(|&p| span(p, npix))) {
+        if w.0 < w.1 && reads.iter().chain(&writes).any(|r| r.0 < w.1 && w.0 < r.1) {
+            return rw_status::RW_ERR_PARAM;
+        }
+        writes.push(w);
+    }
+    let r = match &wst {
+        Some(w) => reduce_raw_weighted(&stack, w, op, &raw, o),
+        None => reduce_raw(&stack, op, &raw, mref, o),
+    };
+    match r {
         Ok(()) => rw_status::RW_OK,
         Err(e) => status(e),
     }
@@ -239,20 +288,23 @@ pub extern "C" fn rw_set_threads(threads: u32) {
     THREADS.store(threads.max(1) as usize, Ordering::Relaxed);
 }
 
-/// Human-readable description of a status code (static string).
+/// Human-readable description of a status code (static string; "unknown status" for values
+/// that are not an `rw_status`).
 #[no_mangle]
-pub extern "C" fn rw_status_string(s: rw_status) -> *const c_char {
-    (match s {
-        rw_status::RW_OK => c"ok",
-        rw_status::RW_ERR_DEPTH => c"stack depth out of range (1..=512 frames)",
-        rw_status::RW_ERR_SHAPE => c"sizes disagree",
-        rw_status::RW_ERR_PARAM => c"parameter out of range",
-        rw_status::RW_ERR_DTYPE => c"unsupported dtype",
-        rw_status::RW_ERR_ISA => c"requested ISA not available on this CPU",
-        rw_status::RW_ERR_NULL => c"a required pointer is NULL",
-        rw_status::RW_ERR_INTERNAL => c"internal error",
-    })
-    .as_ptr()
+pub extern "C" fn rw_status_string(s: i32) -> *const c_char {
+    // An `i32`, not `rw_status`: C can pass any int, and an out-of-range value in a Rust enum
+    // parameter is undefined behavior.
+    const ALL: [(rw_status, &CStr); 8] = [
+        (rw_status::RW_OK, c"ok"),
+        (rw_status::RW_ERR_DEPTH, c"stack depth out of range (1..=512 frames)"),
+        (rw_status::RW_ERR_SHAPE, c"sizes disagree"),
+        (rw_status::RW_ERR_PARAM, c"parameter out of range"),
+        (rw_status::RW_ERR_DTYPE, c"unsupported dtype"),
+        (rw_status::RW_ERR_ISA, c"requested ISA not available on this CPU"),
+        (rw_status::RW_ERR_NULL, c"a required pointer is NULL"),
+        (rw_status::RW_ERR_INTERNAL, c"internal error"),
+    ];
+    ALL.iter().find(|(v, _)| *v as i32 == s).map_or(c"unknown status", |&(_, m)| m).as_ptr()
 }
 
 // ------------------------------------------------------------------ clip constructors
@@ -510,26 +562,13 @@ pub unsafe extern "C" fn rw_weighted_quantile_f32(
         let op = Op::WeightedQuantile(WeightedQuantileSpec::new(qs));
         let nan = if nan_omit != 0 { NanPolicy::Omit } else { NanPolicy::Propagate };
         let mut o = opts(nan, None);
+        let outs: Vec<(*mut u8, DType)> = os.iter().map(|&p| (p as *mut u8, DType::F32)).collect();
         if weight_frames.is_null() {
             o.weights = Some(std::slice::from_raw_parts(weights, n).to_vec());
-            let outs: Vec<(*mut u8, DType)> = os.iter().map(|&p| (p as *mut u8, DType::F32)).collect();
             return run(DType::F32, frames as _, n, npix, &op, &outs, None, &o);
         }
-        let fr = std::slice::from_raw_parts(frames as *const *const u8, n);
-        let wf = std::slice::from_raw_parts(weight_frames as *const *const u8, n);
-        if fr.iter().chain(wf.iter()).any(|p| p.is_null()) {
-            return rw_status::RW_ERR_NULL;
-        }
-        let shape = [npix];
-        let strides = [4isize];
-        let stack = RawStack { dtype: DType::F32, frames: fr, shape: &shape, strides: &strides };
-        let wst = RawStack { dtype: DType::F32, frames: wf, shape: &shape, strides: &strides };
-        let raw: Vec<RawOut> =
-            os.iter().map(|&p| RawOut { ptr: p as *mut u8, dtype: DType::F32, strides: &strides }).collect();
-        match reduce_raw_weighted(&stack, &wst, &op, &raw, &o) {
-            Ok(()) => rw_status::RW_OK,
-            Err(e) => status(e),
-        }
+        let wmap = Some((weight_frames as *const *const u8, DType::F32));
+        run_weighted(DType::F32, frames as _, n, npix, &op, &outs, None, wmap, &o)
     })
 }
 
@@ -674,32 +713,12 @@ pub unsafe extern "C" fn rw_clip_mean_f32(
     out: *mut f32,
     rejected: *mut u16,
 ) -> rw_status {
-    if rejected.is_null() {
-        return rw_clip_combine_f32(
-            frames,
-            n,
-            npix,
-            clip,
-            core::ptr::null(),
-            out,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-        );
-    }
-    let mut hi = vec![0u16; npix];
-    let s = rw_clip_combine_f32(
-        frames,
-        n,
-        npix,
-        clip,
-        core::ptr::null(),
-        out,
-        rejected,
-        hi.as_mut_ptr(),
-        core::ptr::null(),
-    );
-    if s == rw_status::RW_OK {
+    // Low rejections go straight to `rejected`, high ones to a buffer added in afterwards.
+    let mut hi = if rejected.is_null() { vec![] } else { vec![0u16; npix] };
+    let high = if rejected.is_null() { core::ptr::null_mut() } else { hi.as_mut_ptr() };
+    let null = core::ptr::null();
+    let s = rw_clip_combine_f32(frames, n, npix, clip, null, out, rejected, high, null as _);
+    if s == rw_status::RW_OK && !rejected.is_null() {
         let r = std::slice::from_raw_parts_mut(rejected, npix);
         for (a, b) in r.iter_mut().zip(hi.iter()) {
             *a += *b;
@@ -750,6 +769,22 @@ pub unsafe extern "C" fn rw_clip_combine_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An output inside a frame (or another output) is refused before anything is written.
+    #[test]
+    fn overlapping_outputs_are_param_errors() {
+        let mut store: Vec<f32> = (0..5 * 64).map(|i| i as f32).collect();
+        let base = store.as_mut_ptr();
+        let ptrs: Vec<*const f32> = (0..5).map(|k| base.wrapping_add(k * 64) as *const f32).collect();
+        let before = store.clone();
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 5, 64, base.wrapping_add(64 + 16)) };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        assert_eq!(store, before);
+        let mut out = vec![0f32; 64];
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 5, 64, out.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(out[0], 128.0);
+    }
     #[test]
     fn clip_mean_roundtrip() {
         let frames: Vec<Vec<f32>> = (0..9).map(|k| vec![if k == 4 { 1000.0 } else { k as f32 }; 33]).collect();
@@ -804,6 +839,18 @@ mod tests {
         };
         assert_eq!(s, rw_status::RW_OK);
         assert_eq!(out[0], 2.0);
+    }
+
+    /// Any int is a valid argument (C enums are ints); unknown codes get one fixed message.
+    #[test]
+    fn status_string_takes_any_int() {
+        let unknown = rw_status_string(42);
+        assert!(!unknown.is_null());
+        assert_eq!(rw_status_string(-1), unknown);
+        assert_eq!(rw_status_string(8), unknown);
+        for s in 0..8 {
+            assert_ne!(rw_status_string(s), unknown);
+        }
     }
 
     /// Median sigma clipping averages the replaced stack; weights are refused, not misapplied.
@@ -882,5 +929,24 @@ mod tests {
             rw_weighted_quantile_f32(ptrs.as_ptr(), 5, 7, w.as_ptr(), wp.as_ptr(), q.as_ptr(), 1, 0, outs.as_ptr())
         };
         assert_eq!(s, rw_status::RW_ERR_PARAM);
+        // an output inside a weight-map frame is refused before anything runs
+        let mut wm2 = wm.clone();
+        let wp2: Vec<*const f32> = wm2.iter().map(|f| f.as_ptr()).collect();
+        let into_weights = [wm2[2].as_mut_ptr()];
+        let s = unsafe {
+            rw_weighted_quantile_f32(
+                ptrs.as_ptr(),
+                5,
+                7,
+                core::ptr::null(),
+                wp2.as_ptr(),
+                q.as_ptr(),
+                1,
+                0,
+                into_weights.as_ptr(),
+            )
+        };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        assert_eq!(wm2[2], vec![1.0; 7]);
     }
 }

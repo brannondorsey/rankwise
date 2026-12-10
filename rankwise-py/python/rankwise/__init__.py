@@ -51,12 +51,16 @@ _AxisError = getattr(np, "exceptions", np).AxisError  # np.exceptions is NumPy 1
 # --------------------------------------------------------------------------- plumbing
 
 class _Stack:
-    """A validated input: n frame addresses sharing one strided layout."""
+    """A validated input: n frames sharing one strided layout. `srcs` are the arrays holding
+    them; frame k's element 0 is byte `frame_off[k]` of `srcs[frame_src[k]]` (`frame_src` may
+    be one int for all frames, `frame_off` a range). The extension checks every frame against
+    its array before reading."""
 
-    __slots__ = ("keep", "dtype", "orig_dtype", "n", "frames", "shape", "strides", "axis", "ndim", "first_slice")
+    __slots__ = ("keep", "srcs", "dtype", "orig_dtype", "n", "frame_src", "frame_off", "shape", "strides", "axis",
+                 "ndim", "first_slice")
 
-    def describe_args(self):
-        return self.dtype, self.frames, list(self.shape), list(self.strides)
+    def frame_args(self):
+        return self.srcs, self.frame_src, self.frame_off
 
 
 def _native(arr: np.ndarray) -> np.ndarray:
@@ -100,7 +104,8 @@ def _prep(a, axis) -> _Stack:
         s.keep = frames
         s.dtype = _NATIVE[frames[0].dtype]
         s.n = len(frames)
-        s.frames = [f.__array_interface__["data"][0] for f in frames]
+        s.srcs = frames
+        s.frame_src, s.frame_off = list(range(len(frames))), [0] * len(frames)
         s.shape, s.strides = tuple(shape), tuple(frames[0].strides)
         s.axis, s.ndim = 0, len(shape) + 1
         s.first_slice = lambda: np.array([f.flat[0] if f.size else np.nan for f in frames])
@@ -129,9 +134,10 @@ def _prep(a, axis) -> _Stack:
     s.keep = arr
     s.dtype = _NATIVE[arr.dtype]
     s.n = arr.shape[axis]
-    base = arr.__array_interface__["data"][0]
     fs = arr.strides[axis]
-    s.frames = [base + k * fs for k in range(s.n)]
+    s.srcs = [arr]
+    s.frame_src = 0
+    s.frame_off = range(0, s.n * fs, fs) if fs else [0] * s.n
     s.shape = arr.shape[:axis] + arr.shape[axis + 1:]
     s.strides = arr.strides[:axis] + arr.strides[axis + 1:]
     s.axis, s.ndim = axis, arr.ndim
@@ -151,8 +157,8 @@ def _first_slice(arr, axis):
 
 def _out_entry(o: np.ndarray | None, rest_ndim: int):
     if o is None:
-        return (0, "uint16", [0] * rest_ndim)
-    return (o.__array_interface__["data"][0], _OUT_OK[o.dtype], list(o.strides))
+        return (None, "uint16", [0] * rest_ndim)
+    return (o, _OUT_OK[o.dtype], list(o.strides))
 
 
 def _opts(*, omit=False, nodata=None, threads=1, isa=None, scale=None, offset=None, weights=None, staging=None):
@@ -229,10 +235,47 @@ def _in_np_dtype(s: _Stack):
     return np.dtype(s.dtype)
 
 
-def _run(op, s: _Stack, outs, opts, mask=None, wmap=None):
+def _shares(o, arrays) -> bool:
+    return any(x is not None and np.may_share_memory(o, x) for x in arrays)
+
+
+def _self_overlaps(o) -> bool:
+    """Whether two elements of `o` share memory (a zero stride, or strides that interleave)."""
+    dims = sorted((abs(st), n) for st, n in zip(o.strides, o.shape) if n > 1)
+    extent = o.itemsize
+    for st, n in dims:
+        if st < extent:
+            return True
+        extent = st * (n - 1) + extent
+    return False
+
+
+def _unalias(outs, keep):
+    """The kernels need outputs that overlap neither the input, each other nor themselves
+    (threads read frames while others write outputs). Returns the arrays to write, with a
+    temporary in place of each aliased one, and the (output, temporary) pairs to copy back
+    afterwards."""
+    srcs = keep if isinstance(keep, list) else [keep]
+    work, back = [], []
+    for i, o in enumerate(outs):
+        if o is not None and (_shares(o, srcs) or _shares(o, outs[:i]) or _self_overlaps(o)):
+            t = np.empty(o.shape, o.dtype)
+            work.append(t)
+            back.append((o, t))
+        else:
+            work.append(o)
+    return work, back
+
+
+def _run(op, s: _Stack, outs, opts, mask=None, wmap=None, wkeep=None):
     rest = len(s.shape)
+    # a weight map (`wkeep`, one weight per value) is read like the input
+    srcs = (s.keep if isinstance(s.keep, list) else [s.keep]) + ([wkeep] if wkeep is not None else [])
+    outs, back = _unalias(outs, srcs)
     entries = [_out_entry(o, rest) for o in outs]
-    _rw.reduce(op, s.dtype, s.frames, list(s.shape), list(s.strides), entries, mask, opts, wmap)
+    _rw.reduce(op, s.dtype, *s.frame_args(), list(s.shape), list(s.strides), entries, mask, opts, wmap)
+    for o, t in back:
+        np.copyto(o, t)
 
 
 def _simple(op, a, axis, out, keepdims, dtype_fn, *, omit=False, nodata=None, threads=1, isa=None,
@@ -388,14 +431,15 @@ def _weight_spec(s: _Stack, weights):
             raise ValueError("Weights must be non-negative.")
         return [float(x) for x in w.astype(np.float64)], None, None
     # (the kernel checks a weight map for negative weights before it runs)
-    # one weight per value: a second stack laid out like the input
+    # one weight per value: a second stack laid out like the input, as (arrays, frame_src,
+    # frame_off, dtype, strides), which the extension checks against the array's memory
+    w = np.asarray(w)
     if not (w.dtype in (np.dtype(np.float32), np.dtype(np.float64)) and w.dtype.isnative):
         w = w.astype(np.float64)  # NumPy's cumsum(dtype=float64) widens the same way
-    base = w.__array_interface__["data"][0]
     ax = 0 if is_list else s.axis
     st = w.strides[ax]
     rest = w.strides[:ax] + w.strides[ax + 1:]
-    return None, ([base + k * st for k in range(s.n)], _OUT_OK[w.dtype], list(rest)), w
+    return None, ([w], 0, range(0, s.n * st, st) if st else [0] * s.n, _OUT_OK[w.dtype], list(rest)), w
 
 
 def _weighted_quantile(a, q, axis, out, method, keepdims, weights, *, omit, percent, nodata, threads, isa,
@@ -430,8 +474,7 @@ def _weighted_quantile(a, q, axis, out, method, keepdims, weights, *, omit, perc
     if flat.size:  # an empty q gives an empty result, as in NumPy
         _run(op, s, [work2[j, ...] for j in range(flat.size)],
              _opts(omit=omit or nodata is not None, nodata=nodata, threads=threads, isa=isa, weights=per_frame),
-             wmap=wmap)
-    del wkeep
+             wmap=wmap, wkeep=wkeep)
     if omit and work.dtype.kind == "f" and np.isnan(work).any():
         warnings.warn(_ALL_NAN, RuntimeWarning, stacklevel=3)
     res = _finish(work, final, copy, keepdims, s.axis, lead_len=qa.ndim, out_given=out is not None)
@@ -781,7 +824,7 @@ def clip_combine(a, method="sigma", sigma=3.0, sigma_lower=None, sigma_upper=Non
             if any(f.strides != mframes[0].strides or f.dtype != mframes[0].dtype for f in mframes):
                 # every map frame is written with frame 0's dtype and strides
                 raise ValueError("mask frames must share one dtype and memory layout (e.g. all C-contiguous)")
-            mspec = ([f.__array_interface__["data"][0] for f in mframes], _OUT_OK[mframes[0].dtype],
+            mspec = (mframes, list(range(s.n)), [0] * s.n, _OUT_OK[mframes[0].dtype],
                      list(mframes[0].strides))
         else:
             if not isinstance(mask, np.ndarray) or mask.shape != np.shape(s.keep):
@@ -790,14 +833,21 @@ def clip_combine(a, method="sigma", sigma=3.0, sigma_lower=None, sigma_upper=Non
                 raise TypeError("mask must be bool or uint8")
             if not mask.flags.writeable:
                 raise ValueError("mask must be writeable")
-            base = mask.__array_interface__["data"][0]
             st = mask.strides[s.axis]
-            mspec = ([base + k * st for k in range(s.n)], _OUT_OK[mask.dtype],
+            mspec = ([mask], 0, range(0, s.n * st, st) if st else [0] * s.n, _OUT_OK[mask.dtype],
                      list(mask.strides[:s.axis] + mask.strides[s.axis + 1:]))
     rest = len(s.shape)
-    entries = [_out_entry(work, rest), _out_entry(lo_arr, rest), _out_entry(hi_arr, rest)]
-    _rw.reduce(op, s.dtype, s.frames, list(s.shape), list(s.strides), entries, mspec,
+    if mask is not None:
+        marrs = list(mask) if _is_frame_list(a) else [mask]
+        srcs = s.keep if isinstance(s.keep, list) else [s.keep]
+        if any(_shares(m, srcs + [work, lo_arr, hi_arr]) for m in marrs):
+            raise ValueError("mask must not share memory with the input or the outputs")
+    (w0, w1, w2), back = _unalias([work, lo_arr, hi_arr], s.keep)
+    entries = [_out_entry(w0, rest), _out_entry(w1, rest), _out_entry(w2, rest)]
+    _rw.reduce(op, s.dtype, *s.frame_args(), list(s.shape), list(s.strides), entries, mspec,
                _opts(threads=threads, isa=isa, scale=scale, offset=offset, weights=weights))
+    for o, t in back:
+        np.copyto(o, t)
     if rejected is not None:
         np.add(lo_arr, hi_arr, out=rejected, casting="unsafe")
     res = _finish(work, final, copy, False, s.axis, out_given=out is not None)
@@ -871,4 +921,4 @@ def describe(a, axis=None, op: str = "median", q=None, **kw) -> str:
         spec = {"kind": "clip", "method": "sigma"}
     else:
         spec = {"kind": op}
-    return _rw.describe(spec, s.dtype, s.frames, list(s.shape), list(s.strides), _opts(**kw))
+    return _rw.describe(spec, s.dtype, *s.frame_args(), list(s.shape), list(s.strides), _opts(**kw))

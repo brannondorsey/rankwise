@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["rankwise", "rankwise-capi", "rankwise-py"]
+members = ["rankwise", "rankwise-capi", "rankwise-py", "rankwise-js"]
 default-members = ["rankwise", "rankwise-capi"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
@@ -21,3 +21,11 @@ codegen-units = 1
 
 [profile.bench]
 inherits = "release"
+
+# CI's test and build-check profile: release codegen (opt-level 3, no debug assertions) without
+# fat LTO or a single codegen unit. With those, cargo runs fat LTO again for every test binary,
+# which was most of CI's build time. Release and benchmark builds keep `release` and `bench`.
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16

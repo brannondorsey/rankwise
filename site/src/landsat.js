@@ -1,4 +1,4 @@
-// 05 · Every Landsat 8/9 pass over Seattle and Tacoma in 2023–2024 (90 scenes, real data via
+// 06 Examples · Every Landsat 8/9 pass over Seattle and Tacoma in 2023–2024 (90 scenes, real data via
 // Microsoft Planetary Computer). Medians run per pixel on the GPU: with clouds kept (np.median) or
 // with QA-flagged clouds and shadows as nodata (rw.median(..., nodata=0)).
 import * as THREE from "three";
@@ -147,8 +147,8 @@ export async function initLandsat() {
   });
 
   miniRace($("#ls-race"), [
-    { tool: "rankwise · uint16, nodata=0", s: 0.231, rw: true },
-    { tool: "Bottleneck nanmedian", s: 4.91 },
-    { tool: "NumPy nanmedian", s: 20.6 },
+    { tool: "rankwise · uint16, nodata=0", s: 0.211, rw: true },
+    { tool: "Bottleneck nanmedian", s: 5.18 },
+    { tool: "NumPy nanmedian", s: 24.5 },
   ], "median of 90 × 2048² · 65% cloud");
 }

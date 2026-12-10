@@ -7,6 +7,7 @@ use crate::layout::{collapse, RawMask, RawOut, RawStack};
 use crate::net;
 use crate::netgen;
 use crate::quantile::{quantile_index, Lerp, QIdx, ScipyLinear};
+use crate::rows::Trusted;
 use crate::simd::{resolve_isa, Isa};
 use crate::spec::{ArgRank, Combine, DType, NanPolicy, Op, Precision, Rejection};
 use crate::{Error, Result, MAX_FRAMES};
@@ -33,7 +34,7 @@ const SKEW_SHARE: usize = 8;
 fn set_share(frames: &[*const u8]) -> usize {
     let mut buckets = std::collections::HashMap::new();
     for &f in frames {
-        *buckets.entry(((f as usize) >> 6) & 0x7FF).or_insert(0usize) += 1;
+        *buckets.entry((f.addr() >> 6) & 0x7FF).or_insert(0usize) += 1;
     }
     buckets.values().copied().max().unwrap_or(0)
 }
@@ -116,41 +117,8 @@ fn needed_union(tab: &[QIdx], n: usize, out: &mut Vec<usize>) {
     }
 }
 
-/// Whether any element of a strided float32/float64 weight map is negative (rows along the
-/// innermost dimension, so the inner loop is a plain strided scan).
-unsafe fn any_negative(w: &RawStack) -> bool {
-    let nd = w.shape.len();
-    if w.shape.contains(&0) {
-        return false;
-    }
-    let (inner, ips) = if nd == 0 { (1, 0) } else { (w.shape[nd - 1], w.strides[nd - 1]) };
-    let outer: usize = w.shape[..nd.saturating_sub(1)].iter().product();
-    let mut idx = vec![0usize; nd.saturating_sub(1)];
-    for &base in w.frames {
-        idx.iter_mut().for_each(|i| *i = 0);
-        for _ in 0..outer {
-            let off: isize = idx.iter().zip(w.strides).map(|(&i, &s)| i as isize * s).sum();
-            let row = base.offset(off);
-            let neg = match w.dtype {
-                DType::F32 => (0..inner).any(|p| (row.offset(p as isize * ips) as *const f32).read_unaligned() < 0.0),
-                _ => (0..inner).any(|p| (row.offset(p as isize * ips) as *const f64).read_unaligned() < 0.0),
-            };
-            if neg {
-                return true;
-            }
-            for d in (0..idx.len()).rev() {
-                idx[d] += 1;
-                if idx[d] < w.shape[d] {
-                    break;
-                }
-                idx[d] = 0;
-            }
-        }
-    }
-    false
-}
-
-/// Validate and plan. `outs` must have [`Op::n_outputs`] entries.
+/// Validate and plan. `outs` must have [`Op::n_outputs`] entries; `wmap` is a weight map
+/// (weighted quantiles with one weight per value), laid out like `stack`.
 pub(crate) fn plan(
     stack: &RawStack,
     op: &Op,
@@ -244,10 +212,6 @@ pub(crate) fn plan(
         }
         if wm.frames.iter().any(|p| p.is_null()) {
             return Err(Error::Param("null weight map frame".into()));
-        }
-        // SAFETY: the caller guarantees the weight map is readable over its shape and strides.
-        if unsafe { any_negative(wm) } {
-            return Err(Error::Param("Weights must be non-negative.".into()));
         }
     } else if weighted && opts.weights.is_none() {
         return Err(Error::Param("weighted quantiles need weights (Options::weights or a weight map)".into()));
@@ -395,25 +359,29 @@ pub(crate) fn plan(
     }
 
     let (net_full, net_fast, net_bitonic, net_pairs) = if weighted {
-        // Only the pair network runs; the others are for describe().
-        let pairs = Arc::new(netgen::batcher(n));
-        (net::NetPlan::Interp(pairs.clone()), net::NetPlan::Interp(pairs.clone()), net::NetPlan::Trivial, pairs)
+        // Only the pair network runs; the other plans report it in describe().
+        let pairs = Arc::new(net::Comparators::new(n, netgen::batcher(n)));
+        (net::NetPlan::Interp(pairs.clone()), net::NetPlan::Interp(pairs.clone()), net::NetPlan::Trivial, Some(pairs))
     } else {
         let net_full = full_sort();
         let net_fast = match &fast_needed {
             Some(r) => net::plan(n, Some(r), unroll),
             None => net_full.clone(),
         };
-        (net_full, net_fast, net::bitonic_plan(n), Arc::new(vec![]))
+        (net_full, net_fast, net::bitonic_plan(n), None)
     };
 
     let out_strides: Vec<&[isize]> =
         outs.iter().map(|o| if o.ptr.is_null() { stack.strides_zero() } else { o.strides }).collect();
-    // The weight map rides in the mask slot (they never come together).
+    // The weight map rides in the rejection map's slot (they never come together).
     let space =
         collapse(stack.shape, stack.strides, &out_strides, mask.map(|m| m.strides).or(wmap.map(|w| w.strides)))?;
     let esz = in_dtype.size() as isize;
-    let need_stage = space.npix > 0 && (space.in_ps != esz || sdt != in_dtype);
+    // Direct reads borrow each row of each frame as a slice, which needs every row start
+    // aligned for the dtype.
+    let aligned = stack.frames.iter().all(|&p| p.addr().is_multiple_of(esz as usize))
+        && space.outer_in.iter().all(|s| s % esz == 0);
+    let need_stage = space.npix > 0 && (space.in_ps != esz || sdt != in_dtype || !aligned);
     let share = if n >= SKEW_SHARE { set_share(stack.frames) } else { 0 };
     let staged = match opts.staging {
         Staging::Always => true,
@@ -430,16 +398,15 @@ pub(crate) fn plan(
         n,
         in_dtype,
         sdt,
-        frames: stack.frames.iter().map(|&p| p as usize).collect(),
         space,
-        outs: outs.iter().map(|o| (o.ptr as usize, o.dtype)).collect(),
-        mask: mask.map(|m| (m.frames.iter().map(|&p| p as usize).collect(), m.dtype)),
-        wmap: wmap.map(|w| (w.frames.iter().map(|&p| p as usize).collect(), w.dtype)),
+        missing,
+        // widened uint16 (normalization) loses the marker in `missing`; staging keeps it
+        stage_nodata: if in_dtype == DType::U16 && sdt != DType::U16 { opts.nodata.map(|v| v as u16) } else { None },
+        norm,
         weights: opts.weights.clone(),
+        weight_map: wmap.map(|w| w.dtype),
         net_pairs,
         bad_weights: AtomicBool::new(false),
-        missing,
-        norm,
         kern,
         net_fast,
         net_full,
@@ -494,56 +461,55 @@ fn units(job: &Job) -> Vec<Unit> {
     v
 }
 
-pub(crate) fn execute(job: &Job) {
-    let us = units(job);
+pub(crate) fn execute(job: Trusted<'_>) -> Result<()> {
+    let d = arch::Dispatch::new(job.isa).ok_or(Error::UnsupportedIsa(job.isa.name()))?;
+    let us = units(&job);
     if us.is_empty() {
-        return;
+        return Ok(());
     }
-    if job.threads <= 1 || us.len() == 1 {
-        for u in us {
-            unsafe { arch::run(job, u) };
+    let threads = job.threads;
+    let work = job.units(us);
+    let run = || {
+        while let Some((u, io)) = work.take() {
+            arch::run(d, work.job(), io, u);
         }
-        return;
+    };
+    // WebAssembly without shared memory has no threads: run on the calling thread (callers
+    // parallelize with one instance per Web Worker / worker_thread instead).
+    if threads <= 1 || work.len() == 1 || cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+        run();
+        return Ok(());
     }
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let next = AtomicUsize::new(0);
-    let workers = job.threads.min(us.len());
+    let workers = threads.min(work.len());
     // rayon's global pool, at most `threads` workers at once. (Building a ThreadPool here
     // spawned and joined `threads` OS threads on every call.)
     #[cfg(feature = "rayon")]
     rayon::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|_| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= us.len() {
-                    break;
-                }
-                unsafe { arch::run(job, us[i]) };
-            });
+            s.spawn(|_| run());
         }
     });
     #[cfg(not(feature = "rayon"))]
     {
         std::thread::scope(|s| {
             for _ in 0..workers {
-                s.spawn(|| loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= us.len() {
-                        break;
-                    }
-                    unsafe { arch::run(job, us[i]) };
-                });
+                s.spawn(run);
             }
         });
     }
+    Ok(())
 }
 
 /// Compute `op` over a raw strided stack.
 ///
 /// # Safety
-/// Every frame pointer must be valid for reads over `shape`/`strides`, every non-null output
-/// (and the mask) valid for writes over its strides, and outputs must not overlap inputs or
-/// each other.
+/// For the duration of the call: every frame pointer must be valid for reads of initialized
+/// elements over `shape`/`strides`, which nothing writes; every non-null output (and every
+/// rejection-map frame) must be valid for writes over its strides; and outputs must not
+/// overlap inputs, each other or themselves. Debug builds check the overlap part and panic
+/// before touching memory if it does not hold: exactly for contiguous layouts and any layouts
+/// whose extents are apart, at any size; element by element otherwise, for calls of up to 2^20
+/// elements read and written.
 pub unsafe fn reduce_raw(
     stack: &RawStack,
     op: &Op,
@@ -552,13 +518,19 @@ pub unsafe fn reduce_raw(
     opts: &Options,
 ) -> Result<()> {
     let job = plan(stack, op, outs, mask, None, opts)?;
-    run_job(&job)
+    // Debug builds check that no output overlaps the input, another output or itself.
+    #[cfg(debug_assertions)]
+    crate::contract::check(&job, stack, outs, mask, None);
+    // SAFETY: `job` was planned from these same arguments, and this function's contract is
+    // `Trusted::new`'s.
+    execute(unsafe { Trusted::new(&job, stack, outs, mask, None) })?;
+    finish(&job)
 }
 
-fn run_job(job: &Job) -> Result<()> {
-    execute(job);
+/// What a job found while it ran: weights that total zero, inf or NaN at some pixel, which
+/// NumPy raises for (its check comes after the normalization, so outputs are written, NaN there).
+pub(crate) fn finish(job: &Job) -> Result<()> {
     if job.bad_weights.load(Ordering::Relaxed) {
-        // NumPy's check after the normalization; outputs are written (NaN at those pixels).
         return Err(Error::Param("Weights included NaN, inf or were all zero.".into()));
     }
     Ok(())
@@ -568,12 +540,14 @@ fn run_job(job: &Job) -> Result<()> {
 /// weight per value, `weights` laid out like `stack` (same shape, its own frames and strides),
 /// as `np.quantile(a, q, axis, method="inverted_cdf", weights=w)` with `w.shape == a.shape`.
 ///
-/// Weights must be non-negative (checked before any kernel runs). A pixel whose weights (of
-/// its valid values, with NaN omitted) total zero, inf or NaN makes the call return
+/// Weights must be non-negative (checked before any output is written). A pixel whose weights
+/// (of its valid values, with NaN omitted) total zero, inf or NaN makes the call return
 /// [`Error::Param`] after every output is written, as NumPy raises.
 ///
 /// # Safety
-/// As [`reduce_raw`]; every weight frame must be valid for reads over `shape`/`strides`.
+/// As [`reduce_raw`], with the weight map read like the input: every weight frame must be
+/// valid for reads of initialized elements over `shape` and its strides, which nothing writes,
+/// and no output may overlap it. Debug builds check the overlap part, as for [`reduce_raw`].
 pub unsafe fn reduce_raw_weighted(
     stack: &RawStack,
     weights: &RawStack,
@@ -582,7 +556,16 @@ pub unsafe fn reduce_raw_weighted(
     opts: &Options,
 ) -> Result<()> {
     let job = plan(stack, op, outs, None, Some(weights), opts)?;
-    run_job(&job)
+    #[cfg(debug_assertions)]
+    crate::contract::check(&job, stack, outs, None, Some(weights));
+    // SAFETY: `job` was planned from these same arguments, and this function's contract is
+    // `Trusted::new`'s.
+    let mem = unsafe { Trusted::new(&job, stack, outs, None, Some(weights)) };
+    if mem.any_negative_weight() {
+        return Err(Error::Param("Weights must be non-negative.".into()));
+    }
+    execute(mem)?;
+    finish(&job)
 }
 
 /// Describe how a call would run: ISA, lanes, network size and path.

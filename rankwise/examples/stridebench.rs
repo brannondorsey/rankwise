@@ -2,7 +2,6 @@
 //!
 //!     cargo run --release --example stridebench -- [n] [side] [pad_floats] [auto|never|always|skew] [huge 0|1] [offset_bytes]
 use rankwise::*;
-use std::alloc::{alloc, Layout};
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
@@ -27,17 +26,22 @@ fn main() {
         _ => Staging::Auto,
     };
     let huge = a.get(5).map(|s| s != "0").unwrap_or(true);
-    // NumPy puts large arrays 16 bytes into a cache line; pass 16 to reproduce that.
+    // NumPy puts large arrays 16 bytes into a cache line; pass 16 to reproduce that. Whole
+    // f32s only: a `&[f32]` is aligned (tests/oracle.rs covers frames at odd byte addresses).
     let off: usize = a.get(6).and_then(|s| s.parse().ok()).unwrap_or(0);
+    assert!(off.is_multiple_of(4), "offset_bytes must be a multiple of 4");
     let npix = side * side;
     let stride = npix + pad;
-    let len = (n * stride + 16) * 4 + 64;
-    let lay = Layout::from_size_align(len, 2 << 20).unwrap();
-    let p = unsafe { alloc(lay) };
+    // Zeroed allocations this large are fresh mappings, so the advice applies before the
+    // pages are first touched below. Start the frames 2 MiB-aligned, plus `off` bytes.
+    let floats = n * stride + 16;
+    let mut store = vec![0f32; floats + (4 << 20) / 4];
+    let aligned = store.as_ptr().align_offset(2 << 20);
     if huge {
-        advise_huge(p, len);
+        advise_huge(store[aligned..].as_mut_ptr() as *mut u8, floats * 4 + off);
     }
-    let buf: &mut [f32] = unsafe { std::slice::from_raw_parts_mut(p.add(off) as *mut f32, n * stride + 16) };
+    let start = aligned + off / 4;
+    let buf: &mut [f32] = &mut store[start..start + floats];
     let mut s = 12345u64;
     for x in buf.iter_mut() {
         s ^= s << 13;

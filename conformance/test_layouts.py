@@ -64,6 +64,35 @@ def test_out_and_keepdims(isa):
     identical(big[:, ::2], np.median(x, axis=0))
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_out_aliasing_the_input(isa, threads):
+    # NumPy computes as if into a temporary; rankwise copies through one when `out` (or a
+    # count array) shares memory with the input, so threads never read what others write.
+    x = data((5, 64, 300))
+    a = x.copy()
+    rw.median(a, axis=0, out=a[1], threads=threads)
+    identical(a[1], np.median(x, axis=0))
+    b = x.copy()
+    rw.nanmedian(b, axis=0, out=b[0], threads=threads)
+    identical(b[0], np.nanmedian(x, axis=0))
+    c = x.copy()
+    low = c[2].view(np.int32)  # the low counts land in frame 2
+    rw.clip_combine(c, axis=0, low=low, threads=threads)
+    _, want_low, _ = rw.clip_combine(x, axis=0, return_counts=True)
+    assert np.array_equal(low, want_low)
+
+
+def test_self_overlapping_out(isa):
+    # every row of `out` is the same memory: rankwise computes into a temporary and copies it,
+    # so threads never write the same element; which row lands last is NumPy's copy order
+    x = data((5, 64, 300))
+    buf = np.zeros(300, np.float32)
+    out = np.lib.stride_tricks.as_strided(buf, shape=(64, 300), strides=(0, 4), writeable=True)
+    want = np.median(x, axis=0)
+    rw.median(x, axis=0, out=out, threads=4)
+    assert any(np.array_equal(buf, w, equal_nan=True) for w in want)
+
+
 def test_uint8_and_big_endian(isa):
     rng = np.random.default_rng(1)
     u8 = rng.integers(0, 255, (9, 50)).astype(np.uint8)

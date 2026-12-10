@@ -8,51 +8,52 @@
 //! is the first value whose normalized cumulative weight reaches `q`. Missing values (NaN or
 //! `nodata`, omitted) carry index `k + n`, so they sort after every valid value (a real +inf
 //! included) and weigh nothing: their cumulative weights repeat the last valid one.
+//!
+//! Safe code throughout: the block, its index payload and the cumulative sums are slices, and
+//! weights come from the job (one per frame) or from the staging tile (a weight map).
 
-use crate::engine::{at, put, Job, Kern, OutRow, MAXL};
-use crate::netgen::Comparator;
-use crate::simd::{Element, FVector, Mask, Vector};
+use crate::engine::{at, fill_value, lanes_usize, miss_mask, Job, Kern, MAXL};
+use crate::rows::OutRow;
+use crate::simd::{Element, FVector, Vector};
 use std::sync::atomic::Ordering;
-
-/// Compare-exchange `(value, index)` pairs: after it, wire `i` holds the smaller pair.
-#[inline(always)]
-pub(crate) unsafe fn pair_sort<S: Vector>(b: *mut S, ix: *mut S, net: &[Comparator]) {
-    for &(i, j) in net {
-        let (i, j) = (i as usize, j as usize);
-        let (x, y) = (*b.add(i), *b.add(j));
-        let (xi, yi) = (*ix.add(i), *ix.add(j));
-        let swap = y.lt(x).or(y.eq(x).and(yi.lt(xi)));
-        *b.add(i) = S::select(swap, y, x);
-        *b.add(j) = S::select(swap, x, y);
-        *ix.add(i) = S::select(swap, yi, xi);
-        *ix.add(j) = S::select(swap, xi, yi);
-    }
-}
 
 /// Where a block's weights come from.
 pub(crate) enum Weights<'a> {
     /// One weight per frame.
     Frames(&'a [f64]),
-    /// A weight map staged as float64: frame `k`'s weight for lane `i` of the block is at
+    /// A weight map staged as float64: frame `k`'s weight for lane `i` of the block is
     /// `tile[k * ts + off + i]`.
-    Map { tile: *const f64, ts: usize, off: usize },
+    Map { tile: &'a [f64], ts: usize, off: usize },
 }
 
-/// Scratch a weighted block needs: the index payload (`n` vectors) and every lane's
+/// One weighted block: the block after missing values became +inf (`net_len(n)` vectors, sorted
+/// here in place), the values as loaded, each lane's count of valid values and where to write.
+pub(crate) struct WBlk<'a, S: Vector> {
+    pub buf: &'a mut [S],
+    pub raw: &'a [S],
+    pub m: S,
+    pub any_missing: bool,
+    pub lanes: usize,
+    pub p: usize,
+    pub outs: &'a [OutRow<'a>],
+    pub w: Weights<'a>,
+}
+
+/// Scratch a weighted block needs: the index payload (`net_len(n)` vectors) and every lane's
 /// cumulative weights (`n * L`, rank-major).
 pub(crate) struct Scratch<S: Vector> {
-    pub ix: Vec<S>,
-    pub cs: Vec<f64>,
+    ix: Vec<S>,
+    cs: Vec<f64>,
     /// Per quantile: search thresholds, their counts, and the values written.
-    pub thr: Vec<[f64; MAXL]>,
-    pub cnt: Vec<[f64; MAXL]>,
-    pub vals: Vec<[f64; MAXL]>,
+    thr: Vec<[f64; MAXL]>,
+    cnt: Vec<[f64; MAXL]>,
+    vals: Vec<[f64; MAXL]>,
 }
 
 impl<S: Vector> Scratch<S> {
-    pub fn new(n: usize, nq: usize) -> Self {
+    pub fn new(t: S::Token, n: usize, nq: usize) -> Self {
         Scratch {
-            ix: vec![unsafe { S::splat(S::E::ZERO) }; n],
+            ix: vec![S::splat(t, S::E::ZERO); crate::net::net_len(n)],
             cs: vec![0.0; n * S::L],
             thr: vec![[0.0; MAXL]; nq],
             cnt: vec![[0.0; MAXL]; nq],
@@ -61,63 +62,67 @@ impl<S: Vector> Scratch<S> {
     }
 }
 
-/// Sort one block (`b`, missing values already +inf; `raw`, the values as loaded) with frame
-/// indices, then find every lane's weighted quantiles and write them.
+/// Sort one block with frame indices, then find every lane's weighted quantiles and write them.
 #[inline(always)]
-pub(crate) unsafe fn block<S: Vector, C: FVector<E = f64>>(
+pub(crate) fn block<S: Vector, C: FVector<E = f64, Token = S::Token>>(
+    t: S::Token,
     job: &Job,
-    b: *mut S,
-    raw: *const S,
-    ms: &[usize; MAXL],
-    any_missing: bool,
-    lanes: usize,
-    p: usize,
-    outs: &[OutRow],
-    w: &Weights,
+    wb: WBlk<'_, S>,
     sc: &mut Scratch<S>,
 ) {
     let Kern::WQuantile { qs, f32cmp, omit } = &job.kern else { unreachable!() };
     let (omit, f32cmp) = (*omit, *f32cmp);
     let n = job.n;
-    let ix = sc.ix.as_mut_ptr();
+    let l = S::L;
+    let WBlk { buf, raw, m, any_missing, lanes: nl, p, outs, w } = wb;
+    let ms = lanes_usize(m);
+    let net = job.net_pairs.as_ref().expect("weighted jobs plan a pair network");
+
     // Missing values of an omitted slice sort after everything (index k + n).
-    for k in 0..n {
-        let kv = S::splat(S::E::from_usize(k));
-        *ix.add(k) = if omit && any_missing {
-            let mm = crate::engine::miss_mask(*raw.add(k), job.missing);
-            S::select(mm, S::splat(S::E::from_usize(k + n)), kv)
+    for (k, ix) in sc.ix[..n].iter_mut().enumerate() {
+        let kv = S::splat(t, S::E::from_usize(k));
+        *ix = if omit && any_missing {
+            S::select(miss_mask(raw[k], job.missing), S::splat(t, S::E::from_usize(k + n)), kv)
         } else {
             kv
         };
     }
-    pair_sort(b, ix, job.net_pairs.as_slice());
+    crate::net::apply_pairs(buf, &mut sc.ix, net);
 
-    let fill = crate::engine::fill_value(job);
-    let nq = qs.len();
-    let l = S::L;
-    let cs = sc.cs.as_mut_ptr();
     // Cumulative weights in sorted order, one by one in float64 (np.cumsum). Rank-major with
-    // the lanes innermost, so the lanes' add chains run side by side.
+    // the lanes innermost, so the lanes' add chains run side by side. Frame `id`'s weight in
+    // lane `i` is `$weight`; a missing value (`id >= n`) weighs nothing. One loop per kind of
+    // weights, so the per-value work is a load and an add.
     let mut run = [0f64; MAXL];
     let mut ids = [S::E::ZERO; MAXL];
     macro_rules! cumsum {
-        ($weight:expr) => {
-            for k in 0..n {
-                (*ix.add(k)).store(ids.as_mut_ptr());
-                let row = cs.add(k * l);
-                for i in 0..l {
-                    let id = ids[i].to_usize();
-                    run[i] += if id >= n { 0.0 } else { $weight(id, i) };
-                    *row.add(i) = run[i];
+        (|$id:ident, $i:ident| $weight:expr) => {
+            for (row, ixv) in sc.cs.chunks_exact_mut(l).zip(&sc.ix[..n]) {
+                // Whole-vector load, then lanes from a plain store: the network's last
+                // (masked) stores to `ix` cannot forward to lane-sized loads.
+                ixv.store(&mut ids);
+                // Each sum goes to its row as it is made (no copy of `run` afterwards), so the
+                // sums stay in registers: through memory, 8 lanes (AVX2) were latency-bound.
+                let lanes = run[..l].iter_mut().zip(row.iter_mut()).enumerate().zip(&ids[..l]);
+                for (($i, (r, out)), x) in lanes {
+                    let $id = x.whole_to_usize();
+                    *r += if $id < n { $weight } else { 0.0 };
+                    *out = *r;
                 }
             }
         };
     }
     match w {
-        Weights::Frames(f) => cumsum!(|id: usize, _i: usize| *f.get_unchecked(id)),
+        Weights::Frames(f) => {
+            // n long, so `f[id]` with id < n needs no check
+            let f = &f[..n];
+            cumsum!(|id, _i| f[id])
+        }
         Weights::Map { tile, ts, off } => {
-            let base = tile.add(*off);
-            cumsum!(|id: usize, i: usize| *base.add(id * ts + i))
+            // `get`: no panic path in the loop; every index is in range (tile rows are `ts`
+            // long and hold the block)
+            let rows = &tile[off..];
+            cumsum!(|id, i| rows.get(id * ts + i).copied().unwrap_or(0.0))
         }
     }
     // Per lane: what to write when there is no answer, else the search thresholds. No
@@ -127,13 +132,11 @@ pub(crate) unsafe fn block<S: Vector, C: FVector<E = f64>>(
     // dtype's smallest normal (the quotient near q may be subnormal) or the product is
     // subnormal, start from 0.
     let min_normal = if f32cmp { f32::MIN_POSITIVE as f64 } else { f64::MIN_POSITIVE };
-    let thr_all = &mut sc.thr;
-    thr_all.iter_mut().for_each(|t| *t = [0f64; MAXL]);
+    sc.thr.iter_mut().for_each(|t| *t = [0f64; MAXL]);
     let mut status = [0u8; MAXL]; // 0 search, 1 fill, 2 NaN
-    for lane in 0..lanes {
-        let m = ms[lane];
+    for lane in 0..nl {
         let total = run[lane];
-        status[lane] = if omit && m == 0 {
+        status[lane] = if omit && ms[lane] == 0 {
             // np.nanquantile: an all-NaN slice gives NaN before any weight is looked at.
             1
         } else if !(total.is_finite() && total > 0.0) {
@@ -141,40 +144,44 @@ pub(crate) unsafe fn block<S: Vector, C: FVector<E = f64>>(
             // cdf[-1] / cdf[-1] is NaN, before it looks at NaN data.
             job.bad_weights.store(true, Ordering::Relaxed);
             2
-        } else if !omit && m < n {
+        } else if !omit && ms[lane] < n {
             2
         } else {
             0
         };
         if status[lane] == 0 {
-            for (j, &q) in qs.iter().enumerate() {
-                let t = q * total * (1.0 - 1.0 / 1048576.0);
-                thr_all[j][lane] = if q < min_normal || t < f64::MIN_POSITIVE { 0.0 } else { t };
+            for (thr, &q) in sc.thr.iter_mut().zip(qs) {
+                let x = q * total * (1.0 - 1.0 / 1048576.0);
+                thr[lane] = if q < min_normal || x < f64::MIN_POSITIVE { 0.0 } else { x };
             }
         }
     }
     // First rank at or above each threshold: cumulative weights never decrease, so it is the
     // count of those below, counted for C::L lanes at a time.
+    let (one, zero) = (C::splat(t, 1.0), C::splat(t, 0.0));
     let groups = l / C::L;
-    let (one, zero) = (C::splat(1.0), C::splat(0.0));
-    let cnt = &mut sc.cnt;
-    for j in 0..nq {
-        for g in 0..groups {
-            let t = C::load(thr_all[j].as_ptr().add(g * C::L));
+    for (thr, cnt) in sc.thr.iter().zip(sc.cnt.iter_mut()) {
+        let parts = thr[..l].chunks_exact(C::L).zip(cnt[..l].chunks_exact_mut(C::L));
+        for (g, (th, cn)) in parts.enumerate() {
+            let th = C::load(t, th);
             let mut c = zero;
-            for k in 0..n {
-                let x = C::load(cs.add(k * l + g * C::L));
-                c = c.add(C::select(x.lt(t), one, zero));
+            // lanes g·C::L.. of every rank: every `groups`-th chunk of C::L from chunk g
+            for x in sc.cs.chunks_exact(C::L).skip(g).step_by(groups) {
+                c = c.add(C::select(C::load(t, x).lt(th), one, zero));
             }
-            c.store(cnt[j].as_mut_ptr().add(g * C::L));
+            c.store(cn);
         }
     }
-    let at_cs = |k: usize, lane: usize| *cs.add(k * l + lane);
-    let vals = &mut sc.vals;
-    for lane in 0..lanes {
+    let cs = &sc.cs;
+    let at_cs = |k: usize, lane: usize| cs.get(k * l + lane).copied().unwrap_or(f64::INFINITY);
+    for lane in 0..nl {
         match status[lane] {
-            1 => vals.iter_mut().for_each(|v| v[lane] = fill),
-            2 => vals.iter_mut().for_each(|v| v[lane] = f64::NAN),
+            1 => {
+                for (v, o) in sc.vals.iter_mut().zip(outs) {
+                    v[lane] = fill_value(job, o.dtype());
+                }
+            }
+            2 => sc.vals.iter_mut().for_each(|v| v[lane] = f64::NAN),
             _ => {
                 let total = run[lane];
                 let count = if omit { ms[lane] } else { n };
@@ -186,8 +193,8 @@ pub(crate) unsafe fn block<S: Vector, C: FVector<E = f64>>(
                     let r = if r == 0.0 { -1.0 } else { r };
                     r >= q
                 };
-                for (j, &q) in qs.iter().enumerate() {
-                    let mut k = cnt[j][lane] as usize;
+                for ((v, cnt), &q) in sc.vals.iter_mut().zip(&sc.cnt).zip(qs) {
+                    let mut k = cnt[lane] as usize;
                     while k < n {
                         let x = at_cs(k, lane);
                         if reached(x, q) {
@@ -198,12 +205,12 @@ pub(crate) unsafe fn block<S: Vector, C: FVector<E = f64>>(
                             k += 1; // equal sums (zero weights) reach q together
                         }
                     }
-                    vals[j][lane] = at(b, k.min(count - 1), lane).to_f64();
+                    v[lane] = at(buf, k.min(count - 1), lane).to_f64();
                 }
             }
         }
     }
-    for (j, v) in sc.vals.iter().enumerate() {
-        put(&outs[j], p, v, lanes);
+    for (v, o) in sc.vals.iter().zip(outs) {
+        o.put(p, v, nl);
     }
 }
