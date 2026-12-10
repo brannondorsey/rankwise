@@ -95,7 +95,7 @@ impl<'a> Trusted<'a> {
             while p0 < sp.npix {
                 let cnt = CHUNK.min(sp.npix - p0);
                 rows.stage(p0, cnt, &mut tile, CHUNK);
-                if tile.chunks_exact(CHUNK).any(|r| r[..cnt].iter().any(|&x| x < 0.0)) {
+                if tile.as_chunks::<CHUNK>().0.iter().any(|r| r[..cnt].iter().any(|&x| x < 0.0)) {
                     return true;
                 }
                 p0 += cnt;
