@@ -1,4 +1,4 @@
-// 03 · Batcher's odd-even merge network (ported from rankwise/src/netgen.rs), pruned to the ranks
+// 02 · Batcher's odd-even merge network (ported from rankwise/src/netgen.rs), pruned to the ranks
 // you ask for. A column of values sweeps through; only the live comparators fire.
 import { $, el, loop, rangeFill, reduced, segmented } from "./util.js";
 import { batcher, layout, medianRanks, pruneMask, quantileRanks } from "./netgen.js";
@@ -18,6 +18,7 @@ export function initNetwork() {
   const nIn = $("#net-n"), nOut = $("#net-n-out");
   const fill = rangeFill(nIn);
   let preset = "median", n = +nIn.value, net, lay, needed, keep, W, H;
+  nOut.textContent = n; // the readout always shows the slider's value, even one the browser restored
   let cmpEls = [], wireEls = [], outEls = [], dots = [], vals = [], order = [], scan = -1, hold = 0, ci = 0;
 
   function presetRanks() {
@@ -84,8 +85,34 @@ export function initNetwork() {
     outEls.forEach((o, i) => { o.t.textContent = needed.includes(i) ? `r${i}` : ""; });
     $("#net-kept").textContent = k;
     $("#net-total").textContent = net.length;
-    const lbl = needed.length === n ? "every rank" : needed.length === 0 ? "no ranks" : needed.length > 4 ? `${needed.length} ranks` : `rank${needed.length > 1 ? "s" : ""} ${needed.join(", ")}`;
+    const med = medianRanks(n);
+    const isMedian = needed.length === med.length && med.every((r, i) => needed[i] === r);
+    const lbl = needed.length === n ? "every rank"
+      : needed.length === 0 ? "no ranks"
+      : needed.length === 2 && needed[0] === 0 && needed[1] === n - 1 ? `the min and max (ranks 0, ${n - 1})`
+      : isMedian ? `the median (rank${med.length > 1 ? "s" : ""} ${med.join(", ")})`
+      : needed.length > 4 ? `${needed.length} ranks`
+      : `rank${needed.length > 1 ? "s" : ""} ${needed.join(", ")}`;
     $("#net-ranks").textContent = lbl;
+    // the heading names the selected operation
+    const ends = needed.every((r) => r === 0 || r === n - 1);
+    const [w, verb] = needed.length === n ? ["A sort", "needs"]
+      : isMedian ? ["A median", "doesn't need"]
+      : preset === "q" ? ["A quantile", "doesn't need"]
+      : needed.length && ends ? ["A min or max", "doesn't need"]
+      : needed.length === 0 ? ["No rank", "needs"]
+      : needed.length === 1 ? ["One rank", "doesn't need"]
+      : ["A few ranks", "don't need"];
+    const word = $("#net-word");
+    if (word.textContent !== w) {
+      word.textContent = w;
+      word.classList.remove("swap");
+      void word.offsetWidth; // restart the animation
+      word.classList.add("swap");
+    }
+    $("#net-verb").textContent = verb;
+    const saved = Math.round((1 - k / net.length) * 100);
+    $("#net-save").textContent = saved > 0 ? `${saved}% skipped` : "none skipped";
     restart();
   }
 

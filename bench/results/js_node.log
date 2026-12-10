@@ -1,0 +1,47 @@
+
+## Median of 31 frames
+31 × 1024×1024 float32, like stacking registered subs (bench/astro.py)
+rankwise native (avx512)                  13.5 ms    50.5x  identical
+rankwise wasm simd128                     49.3 ms    13.9x  identical
+rankwise wasm simd128, zero-copy          42.8 ms    16.0x  identical
+rankwise wasm portable                  1129.8 ms     0.6x  identical
+JS quickselect (hand-written)            683.7 ms     1.0x  identical
+JS TypedArray.sort per pixel             915.6 ms     0.7x  identical
+d3-array median per pixel               4536.1 ms     0.2x  identical
+
+## Sigma-clipped mean of 31 frames
+31 × 1024×1024 float32, 3σ, 5 iterations, astropy's decisions
+rankwise native (avx512)                  40.2 ms    27.8x  same rejections, mean within 0.0e+0
+rankwise wasm simd128                    173.4 ms     6.4x  same rejections, mean within 0.0e+0
+rankwise wasm simd128, zero-copy         169.8 ms     6.6x  same rejections, mean within 0.0e+0
+rankwise wasm portable                  1622.2 ms     0.7x  same rejections, mean within 0.0e+0
+JS sort + astropy iteration             1116.3 ms     1.0x  same rejections, mean within 0.0e+0
+
+## p10 / p50 / p90 of a 31-member ensemble
+31 × 721×1440 float32 (a 0.25° global grid, as bench/ensemble.py), q as a list: float64 like np.quantile
+rankwise native (avx512)                  24.5 ms    36.8x  identical
+rankwise wasm simd128                     62.8 ms    14.3x  identical
+rankwise wasm simd128, zero-copy          53.2 ms    16.9x  identical
+rankwise wasm portable                  1167.8 ms     0.8x  identical
+JS TypedArray.sort per cell              900.6 ms     1.0x  identical
+d3-array quantile per cell             13522.4 ms     0.1x  identical
+
+## Cloud-free median of 90 uint16 scenes
+90 × 512×512 uint16, 65% nodata (= 0), as bench/landsat.py
+rankwise native (avx512)                  22.9 ms    19.5x  identical
+rankwise wasm simd128                     37.5 ms    11.9x  identical
+rankwise wasm simd128, zero-copy          35.9 ms    12.4x  identical
+rankwise wasm portable                   375.2 ms     1.2x  identical
+JS filter + quickselect                  446.4 ms     1.0x  identical
+
+## Median by stack depth (32M values each)
+n=  4  native   23.6 ms  simd128    98.5 ms  portable   457.2 ms  JS quickselect   612.7 ms  6.2x  identical, native identical
+n=  8  native   12.7 ms  simd128    57.6 ms  portable   585.6 ms  JS quickselect   842.9 ms  14.6x  identical, native identical
+n= 16  native   12.4 ms  simd128    46.4 ms  portable   845.2 ms  JS quickselect  1036.5 ms  22.3x  identical, native identical
+n= 31  native   11.9 ms  simd128    49.8 ms  portable  1177.2 ms  JS quickselect   923.2 ms  18.5x  identical, native identical
+n= 64  native   23.1 ms  simd128    69.5 ms  portable  1560.0 ms  JS quickselect  1017.1 ms  14.6x  identical, native identical
+n=127  native   25.2 ms  simd128   106.4 ms  portable  2017.2 ms  JS quickselect   900.7 ms  8.5x  identical, native identical
+n=255  native   42.5 ms  simd128   129.5 ms  portable  2529.1 ms  JS quickselect   905.5 ms  7.0x  identical, native identical
+n=511  native   48.1 ms  simd128   180.7 ms  portable  3021.2 ms  JS quickselect   915.3 ms  5.1x  identical, native identical
+
+wrote ../bench/results/js_node.json

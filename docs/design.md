@@ -15,11 +15,11 @@ and one `vmaxps`: it advances all 16 stacks at once and never branches on pixel 
 
 Lanes per register:
 
-| dtype | AVX-512 | AVX2 | NEON | portable |
-|---|---|---|---|---|
-| float32 | 16 | 8 | 4 | 8 |
-| float64 | 8 | 4 | 2 | 4 |
-| uint16 | 32 | 16 | 8 | 16 |
+| dtype | AVX-512 | AVX2 | NEON | WebAssembly simd128 | portable |
+|---|---|---|---|---|---|
+| float32 | 16 | 8 | 4 | 4 | 8 |
+| float64 | 8 | 4 | 2 | 2 | 4 |
+| uint16 | 32 | 16 | 8 | 8 | 16 |
 
 ## Pipeline per block of lanes
 
@@ -62,10 +62,10 @@ Min, max, range and argmin/argmax skip the network: they are one streaming pass.
   register-resident network and then interprets only the remaining (pruned) merge levels.
 * **Blocked bitonic networks for deep stacks (AVX-512).** Once the buffer of `n` vectors
   outgrows L1 (48 KiB: past 768 float32 frames on AVX-512), the interpreted merge levels, two
-  loads and two stores per comparator, dominate. Such stacks use the flip variant of Batcher's bitonic sort instead (every comparator puts the minimum on
-  the lower wire, so padding wires past `n` hold +inf and never move): after the chunk sorts,
-  merge stage `s` is a flip layer (wire `i` against `i ^ (2^s − 1)`) and then half-cleaners
-  down to stride 1. Each stage's layers are split as evenly as possible into passes of at
+  loads and two stores per comparator, dominate. Such stacks use the flip variant of Batcher's
+  bitonic sort instead (every comparator puts the minimum on the lower wire, so padding wires
+  past `n` act as +inf and are never loaded or stored): after the chunk sorts, merge stage `s`
+  is a flip layer (wire `i` against `i ^ (2^s − 1)`) and then half-cleaners down to stride 1. Each stage's layers are split as evenly as possible into passes of at
   most four (stage 6 runs 3 + 3, stage 10 runs 4 + 3 + 3), and a pass of `r` layers runs on
   groups of 2^r wires that meet only each other in those layers: load the group, run the
   layers in registers, store it back. The buffer is then read once per three or four layers.
@@ -98,9 +98,51 @@ and the conformance suite cover it.
 
 * `simd/` defines a small `Vector` trait (load, store, min, max, add, sub, mul, compare,
   select, NaN/non-finite masks) with implementations for AVX-512 (F/BW/DQ/VL, opmask
-  registers), AVX2, NEON and a portable array fallback. Kernels are generic over it and
+  registers), AVX2, NEON, WebAssembly simd128 and a portable array fallback. Kernels are generic over it and
   `#[inline(always)]`; `arch.rs` instantiates them inside one `#[target_feature]` function
   per ISA and dtype, so every intrinsic inlines into code compiled for that ISA. No nightly.
+* **Memory safety.** The kernels are safe Rust; `unsafe` is confined to a few audited
+  boundaries, each with a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks` and
+  `unsafe_op_in_unsafe_fn` are denied in the core crate):
+  * *Instructions.* Every vector and mask carries a zero-sized token of its ISA, obtainable
+    only by runtime detection (`Avx2::detect`), from code already compiled with the feature
+    (`Avx2::enabled`), or where the feature is part of the build (NEON, simd128). A vector in
+    hand proves its instructions can run, so all `Vector` methods are safe. Intrinsics are
+    called through `value_intrinsics!` wrappers (plain values in and out, checked by a sealed
+    `Pod` bound, so no pointers; token required; each list marked `unsafe` and vouched for
+    ISA membership), and `arch.rs` enters the `#[target_feature]` entry points with the token
+    as proof. The rank gathers (`gather_rank`) clamp their indices into the buffer first.
+  * *Memory.* Vectors are read and written through slices: `simd::lanes` views `[V]` as its
+    lanes (checked size and alignment), and loads/stores are bounds-checked copies that
+    compile to plain vector moves. Buffers, the staging tile, the skew ring and scratch are
+    typed `Vec`s; comparator networks index slices (the generated networks take `&mut [V; N]`).
+    Interpreted networks index a `[V; P]` (`P`, the wire count rounded up to a power of two)
+    with wire types the compiler can bound: an enum of exactly `P` values up to 512, `u16`
+    masked with `P - 1` past it. The blocked bitonic network masks its wires the same way, so
+    neither pays a bounds check per comparator.
+  * *Caller memory.* `reduce_raw` is the one place a contract on caller memory enters
+    (`rows::Trusted::new`; `reduce_frames` builds the same `Trusted` from its borrows, below);
+    `rows.rs` turns it into row views whose reads and writes check the pixel range first. The
+    direct path borrows frames as slices, so misaligned frames are staged instead. The
+    caller's addresses stay pointers from `reduce_raw`'s arguments (or the borrowed slices) to
+    every access (no integer is turned back into a pointer, so Miri's strict-provenance mode
+    applies). `Trusted` is neither `Copy`, `Send` nor `Sync`: `Trusted::units` checks that the
+    units are disjoint, and threads take units and their views from the resulting
+    `rows::Units`, which hands out each one once and whose `unsafe impl Sync` is where that
+    argument is written down. Every output and rejection-map element the engine writes goes
+    through one function, `OutRow::write`, after it checks the pixel range and the element
+    size; rejection-map rows are `bool` rows, so every write to them is 0 or 1.
+    `reduce_frames` takes no contract on faith: `Trusted::borrowed` builds the same views from
+    its borrowed slices, without `unsafe`, after checking that the plan reaches only their
+    elements. Its element type is a `Sample`, a sealed trait (`f32`, `f64`, `u16`), so the
+    dtype the engine reads is the slices' own.
+  * *Formal verification.* [Anneal](https://github.com/google/anneal) (0.2.0-alpha) was tried
+    on the guard in front of that write (`OutRow::holds`). It does not apply yet: its stable
+    profile admits pointer-free scalar code only (no raw pointers, slices, SIMD intrinsics or
+    FFI, which is every `unsafe` here), its automation needs call-free bodies (`wrapping_sub`
+    is a call), and the call-free rewrite of the guard is not proved by the automatic checker
+    (`autoVerifyAcyclic` returns false) and runs out of memory as a symbolic-execution `rfl`.
+    Miri remains the check for the `unsafe` code.
 * The ISA is chosen per call: an explicit request, else `rankwise.set_isa()` /
   `rw_set_isa()`, else the `RANKWISE_ISA` environment variable (`scalar`, `avx2`, `avx512`,
   `neon`, `auto`), else the fastest the CPU supports (`is_x86_feature_detected!`). The test
@@ -108,20 +150,59 @@ and the conformance suite cover it.
 * **Determinism.** Results are identical across ISAs and thread counts: selections are
   exact; sums use four accumulators keyed by rank (`k % 4`), the same order on every ISA; no
   FMA anywhere. Signed zeros compare equal, but their sign bit can differ between ISAs
-  (x86 `minps` and NEON `fmin` order −0 and +0 differently).
+  (x86 `minps` and NEON `fmin` order −0 and +0 differently). The simd128 kernels use
+  `pmin`/`pmax` with swapped operands, which is `minps`/`maxps` exactly, so WebAssembly gives
+  x86's sign bits on every host, arm64 included.
+* **WebAssembly.** A module cannot detect features at run time, so simd128 is compiled in:
+  `rankwise-js` ships a `+simd128` build and a portable one, and the JS loader validates a
+  one-instruction SIMD module to pick between them. Without shared memory there are no
+  threads (`threads` is ignored); JS spreads work over one instance per worker instead. On
+  wasm the per-block helpers, epilogues and each unrolled network are `inline(never)`
+  instead of `inline(always)` (simd128 is module-wide, so no target features are lost): one
+  426 KB function per ISA kept V8 in its baseline compiler for seconds, and splitting it cut
+  the optimizing compile of the whole module from 2.3 s to 0.3 s and roughly halved first calls.
+  Native builds are unchanged. Unrolled networks go to 24 frames, as on NEON: 16, 24 and 32
+  measured within a few percent in V8, interpreted networks 1.4× slower. See
+  [javascript.md](javascript.md).
 * **Threads.** The core is single-threaded over a range of pixels; `threads=` splits rows
   and pixel ranges across rayon's global pool (Python wheel; at most `min(threads, pool size)`
   at once, the pool sized to the visible CPUs or `RAYON_NUM_THREADS`) or up to `threads`
-  scoped threads (plain Rust, C).
+  scoped threads (plain Rust, C). It is ignored on WebAssembly without shared memory.
 
 ## Rejection
 
 `clip.rs` keeps per-lane rank bounds `[lo, hi)` into the sorted stack. Each pass computes the
-center (a lane-by-lane gather of the middle ranks), the spread (masked sums over the
-registers, two-pass std) and the bounds, then walks each lane's bounds inward from the ends
-(rejections are few, so this is usually zero or one step). Lanes stop independently; the
-block stops when every lane has. In astropy mode the last bounds are re-applied to every
+center (the middle ranks of every lane, fetched with one vector gather), the spread and the
+bounds, then walks each lane's bounds inward from the ends, one gather per step for all
+lanes (rejections are few, so this is usually zero or one step). Lanes stop independently;
+the block stops when every lane has. In astropy mode the last bounds are re-applied to every
 finite value, exactly as `astropy.stats.sigma_clip(..., axis=...)` builds its mask.
+
+* **Spread from anchored partial sums.** astropy's standard deviation does not re-sum the
+  stack every pass. One pass per block builds partial sums of `y = x - median` and `y²`
+  outward from the median rank, so the sum over any kept range `[lo, hi)` is
+  `P[hi] - P[lo]`: four gathers per pass instead of two masked passes over all `n`
+  registers. While the range keeps the median's ranks, both terms add only kept values, so
+  nothing cancels against a rejected outlier, and the shift is a kept value, so
+  `(median − mean)² ≤ cnt·σ²`: the second moment loses at most a factor of `cnt` in relative
+  precision. A lane whose range has dropped one of those values would cancel badly (the
+  median can sit far above a tight cluster that survives it), so it takes two-pass sums
+  for the rest of the clip. So does a lane with two values left: σ = 1 puts its bounds
+  exactly on them, and only two-pass sums round σ as astropy does. `cenfunc="mean"`
+  divides the range's sum once, as before.
+  Siril's convention keeps two-pass sums, whose float32 rounding is what reproduces
+  `siril-cli`. The combined mean is still the masked sum over the final range, in the same
+  order as before, so outputs only change where a decision does.
+* **Both halves at once.** With f64 statistics on f32 data a block's 16 lanes are two f64
+  vectors. A pass is a chain of dependent gathers, a division, a square root and compares,
+  so the two halves run as one `Pair` vector: two independent chains in one instruction
+  stream instead of one after the other. Each pass divides once (by the count, then
+  multiplies), because a 512-bit f64 division holds the divider about as long as the rest of
+  the pass.
+* **Its own function.** The clip kernel is a `#[target_feature]` function per vector type,
+  like the networks, rather than inlined into the per-ISA block loop, and only for the
+  (data, statistics) dtype pairs that can occur (`arch::ClipCompute`): the block loop already
+  holds every other kernel, and adding the rejection code to it multiplied the build time.
 
 Weighted means and the rejection map re-scan the unsorted block, still in L1: because every
 v0.1 rejection decides by value, "kept" is exactly `v_lo <= x <= v_hi`, so frame identity
@@ -134,8 +215,9 @@ benchmark).
 
 ## Memory layout, deep stacks and the power-of-two stride
 
-The direct path streams `n` frames at once, one cache line per frame per block. Two things
-break that:
+The direct path streams `n` frames at once, one cache line per frame per block, and
+prefetches every frame 512 bytes ahead: with the hardware prefetchers alone a median of 31
+frames of 2048×2048 ran at 11 ns/px, against 8 with the prefetch. Two things break that:
 
 * **Deep stacks.** More concurrent streams than the hardware prefetchers track leave the
   loads latency-bound. From 96 frames rankwise copies each frame's next run of pixels
@@ -162,11 +244,11 @@ break that:
   | Frames (1024×1024, 2 MiB pages) | 8 | 16 | 24 | 31 | 40 | 47 | 63 |
   |---|---|---|---|---|---|---|---|
   | median, previous build (direct reads) | 0.98 | 1.22 | 1.33 | 1.63 | 1.61 | 1.92 | 1.08 |
-  | median, skewed reads | 1.06 | 1.03 | 1.13 | 1.19 | 1.16 | 1.20 | 1.21 |
-  | sigma clip, skewed reads | 1.03 | 1.03 | 1.07 | 1.10 | 1.07 | 1.02 | 1.06 |
+  | median, skewed reads | 1.29 | 1.27 | 1.28 | 1.22 | 1.14 | 1.17 | 1.18 |
+  | sigma clip, skewed reads | 1.09 | 1.09 | 1.07 | 1.09 | 1.18 | 1.11 | 1.07 |
 
   (63 frames are staged in both builds.) Skewed reads of cache-resident data cost the same as
-  direct ones, so the remaining 2–21% is on the memory side (each ratio
+  direct ones, so the remaining 7–29% is on the memory side (each ratio
   is the best of four interleaved rounds on a noisy VM). With 4 KiB pages
   a 1.3× gap at 31 frames remains that skewing does not touch; its cause is not identified
   (no hardware counters on this VM). Padding frames by 64 bytes when you allocate them is
@@ -182,8 +264,10 @@ the one chosen, and `RANKWISE_TILE_BYTES` sets the tile size, for measuring othe
 
 Everything is validated before a kernel runs. Rust returns `rankwise::Result`, C returns
 `rw_status` (with `catch_unwind` at every entry point, so no panic crosses the FFI), Python
-raises `ValueError` / `TypeError`. Lanes that end up with no valid values produce NaN (floats),
-the `nodata` value (integer outputs) or −1 (arg-variants), and Python warns like NumPy.
+raises `ValueError` / `TypeError`. Lanes that end up with no valid values produce −1 for the
+arg-variants and NaN otherwise (0 when cast into an integer output), except that select, min,
+max and ptp of uint16 data with `nodata` write the `nodata` value (into float outputs too, unless
+normalization made the stack float). Python warns like NumPy.
 
 ## Design log: provenance
 

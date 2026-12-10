@@ -7,6 +7,7 @@ use crate::layout::{collapse, RawMask, RawOut, RawStack};
 use crate::net;
 use crate::netgen;
 use crate::quantile::{quantile_index, Lerp, QIdx, ScipyLinear};
+use crate::rows::Trusted;
 use crate::simd::{resolve_isa, Isa};
 use crate::spec::{ArgRank, Combine, DType, NanPolicy, Op, Precision, Rejection};
 use crate::{Error, Result, MAX_FRAMES};
@@ -31,7 +32,7 @@ const SKEW_SHARE: usize = 8;
 fn set_share(frames: &[*const u8]) -> usize {
     let mut buckets = std::collections::HashMap::new();
     for &f in frames {
-        *buckets.entry(((f as usize) >> 6) & 0x7FF).or_insert(0usize) += 1;
+        *buckets.entry((f.addr() >> 6) & 0x7FF).or_insert(0usize) += 1;
     }
     buckets.values().copied().max().unwrap_or(0)
 }
@@ -316,7 +317,11 @@ pub(crate) fn plan(stack: &RawStack, op: &Op, outs: &[RawOut], mask: Option<&Raw
         outs.iter().map(|o| if o.ptr.is_null() { stack.strides_zero() } else { o.strides }).collect();
     let space = collapse(stack.shape, stack.strides, &out_strides, mask.map(|m| m.strides))?;
     let esz = in_dtype.size() as isize;
-    let need_stage = space.npix > 0 && (space.in_ps != esz || sdt != in_dtype);
+    // Direct reads borrow each row of each frame as a slice, which needs every row start
+    // aligned for the dtype.
+    let aligned = stack.frames.iter().all(|&p| p.addr().is_multiple_of(esz as usize))
+        && space.outer_in.iter().all(|s| s % esz == 0);
+    let need_stage = space.npix > 0 && (space.in_ps != esz || sdt != in_dtype || !aligned);
     let share = if n >= SKEW_SHARE { set_share(stack.frames) } else { 0 };
     let staged = match opts.staging {
         Staging::Always => true,
@@ -335,11 +340,10 @@ pub(crate) fn plan(stack: &RawStack, op: &Op, outs: &[RawOut], mask: Option<&Raw
         n,
         in_dtype,
         sdt,
-        frames: stack.frames.iter().map(|&p| p as usize).collect(),
         space,
-        outs: outs.iter().map(|o| (o.ptr as usize, o.dtype)).collect(),
-        mask: mask.map(|m| (m.frames.iter().map(|&p| p as usize).collect(), m.dtype)),
         missing,
+        // widened uint16 (normalization) loses the marker in `missing`; staging keeps it
+        stage_nodata: if in_dtype == DType::U16 && sdt != DType::U16 { opts.nodata.map(|v| v as u16) } else { None },
         norm,
         kern,
         net_fast,
@@ -395,56 +399,55 @@ fn units(job: &Job) -> Vec<Unit> {
     v
 }
 
-pub(crate) fn execute(job: &Job) {
-    let us = units(job);
+pub(crate) fn execute(job: Trusted<'_>) -> Result<()> {
+    let d = arch::Dispatch::new(job.isa).ok_or(Error::UnsupportedIsa(job.isa.name()))?;
+    let us = units(&job);
     if us.is_empty() {
-        return;
+        return Ok(());
     }
-    if job.threads <= 1 || us.len() == 1 {
-        for u in us {
-            unsafe { arch::run(job, u) };
+    let threads = job.threads;
+    let work = job.units(us);
+    let run = || {
+        while let Some((u, io)) = work.take() {
+            arch::run(d, work.job(), io, u);
         }
-        return;
+    };
+    // WebAssembly without shared memory has no threads: run on the calling thread (callers
+    // parallelize with one instance per Web Worker / worker_thread instead).
+    if threads <= 1 || work.len() == 1 || cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+        run();
+        return Ok(());
     }
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let next = AtomicUsize::new(0);
-    let workers = job.threads.min(us.len());
+    let workers = threads.min(work.len());
     // rayon's global pool, at most `threads` workers at once. (Building a ThreadPool here
     // spawned and joined `threads` OS threads on every call.)
     #[cfg(feature = "rayon")]
     rayon::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|_| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= us.len() {
-                    break;
-                }
-                unsafe { arch::run(job, us[i]) };
-            });
+            s.spawn(|_| run());
         }
     });
     #[cfg(not(feature = "rayon"))]
     {
         std::thread::scope(|s| {
             for _ in 0..workers {
-                s.spawn(|| loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= us.len() {
-                        break;
-                    }
-                    unsafe { arch::run(job, us[i]) };
-                });
+                s.spawn(run);
             }
         });
     }
+    Ok(())
 }
 
 /// Compute `op` over a raw strided stack.
 ///
 /// # Safety
-/// Every frame pointer must be valid for reads over `shape`/`strides`, every non-null output
-/// (and the mask) valid for writes over its strides, and outputs must not overlap inputs or
-/// each other.
+/// For the duration of the call: every frame pointer must be valid for reads of initialized
+/// elements over `shape`/`strides`, which nothing writes; every non-null output (and every
+/// rejection-map frame) must be valid for writes over its strides; and outputs must not
+/// overlap inputs, each other or themselves. Debug builds check the overlap part and panic
+/// before touching memory if it does not hold: exactly for contiguous layouts and any layouts
+/// whose extents are apart, at any size; element by element otherwise, for calls of up to 2^20
+/// elements read and written.
 pub unsafe fn reduce_raw(
     stack: &RawStack,
     op: &Op,
@@ -453,8 +456,12 @@ pub unsafe fn reduce_raw(
     opts: &Options,
 ) -> Result<()> {
     let job = plan(stack, op, outs, mask, opts)?;
-    execute(&job);
-    Ok(())
+    // Debug builds check that no output overlaps the input, another output or itself.
+    #[cfg(debug_assertions)]
+    crate::contract::check(&job, stack, outs, mask);
+    // SAFETY: `job` was planned from these same arguments, and this function's contract is
+    // `Trusted::new`'s.
+    execute(unsafe { Trusted::new(&job, stack, outs, mask) })
 }
 
 /// Describe how a call would run: ISA, lanes, network size and path.

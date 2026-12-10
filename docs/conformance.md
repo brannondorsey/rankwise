@@ -8,7 +8,7 @@ NumPy 2.5.3, SciPy 1.18.1 and astropy 8.0.2 (`conformance/requirements.txt`).
 ```bash
 pip install -r conformance/requirements.txt
 maturin build --release -m rankwise-py/Cargo.toml -o dist && pip install --find-links dist rankwise
-python -m pytest conformance -q          # 1,175 tests, about a minute
+python -m pytest conformance -q          # 1,178 tests, about a minute
 ```
 
 ## What is checked
@@ -93,10 +93,15 @@ Matching NumPy bit for bit meant reproducing some behaviours that are easy to mi
   stores `maxiters or np.inf`. (In Rust and C, a cap of 0 still runs one pass.)
 * The final mask applies the *last* bounds to every finite value, so a value rejected early
   can come back. NaN and ±inf are masked before clipping.
-* The one difference: astropy sums in the order its partial sort leaves the buffer; rankwise
-  sums in sorted order. Sums of float32 data in float64 are exact over the dynamic range of
-  real images, so the means agree; in principle a value within an ulp of a bound could be
-  decided differently. The suite has not found one.
+* The one difference is how the sums are formed. astropy sums in the order its partial sort
+  leaves the buffer. rankwise sums the mean in sorted order, and takes the standard deviation
+  from partial sums of `x - median` and its square, anchored at the stack's median (two-pass
+  sums once a pixel's kept range has dropped that median or has two values left). Sums of
+  float32 and uint16 data in float64 are exact over the dynamic range of real images, so
+  their masks agree. With float64 data a value exactly on a bound can be decided
+  differently: on tie-heavy small-integer data a randomized sweep found 1,290 such pixels of
+  15.3 M (the earlier two-pass build: 2,986); on continuous data, none. The suite has not
+  found one.
 
 ## Known differences
 
@@ -109,3 +114,22 @@ Matching NumPy bit for bit meant reproducing some behaviours that are easy to mi
   differ in the last bit. Neither is bit for bit.
 * **`nanargmin`/`nanargmax` on all-NaN slices** return −1 and warn; NumPy raises
   (`strict=True` restores that).
+
+### WebAssembly and JavaScript
+
+The JS package runs every case of `rankwise-js/test/make_fixtures.py` on every backend that
+loads: the Node-API addon (AVX-512, AVX2, scalar) and both WebAssembly builds. The 591 cases are
+built from the same value families as this suite, against NumPy 2.5.3, SciPy 1.18.1 and astropy
+8.0.2. Each backend runs them through in-place, zero-copy and caller-supplied outputs, plus
+streamed chunks for WebAssembly. That makes 8,154 checks, all identical, on each of Node 22,
+Bun 1.4 and Deno 2.9, and 5,239 (WebAssembly) in Chromium 153. The core's oracle tests also run
+on `wasm32-wasip1` with simd128. JS-only differences:
+
+* **Indices** (`argmin`, `argmedian`, ...) are Int32Array, not int64.
+* **`q` as a JS number** behaves like a Python float; JS cannot tell `1` from `1.0`, so NumPy's
+  Python-int rule (`q=1` keeps integer dtype under `linear`) is not reproduced.
+* **`nanquantile` on float32 with a list `q`** always returns float64; NumPy returns float32
+  when the first slice is all-NaN (an `apply_along_axis` artifact the Python package copies).
+* **No warnings** for all-NaN slices (NumPy's `RuntimeWarning`).
+* **Signed zeros**: WebAssembly follows x86 on every host; the native addon follows its ISA, as the
+  other libraries do (see design.md).

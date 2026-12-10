@@ -20,7 +20,7 @@ typedef enum {
   RW_ERR_DEPTH = 1,
   // Sizes disagree.
   RW_ERR_SHAPE = 2,
-  // A parameter is out of range.
+  // A parameter is out of range, or an output overlaps a frame or another output.
   RW_ERR_PARAM = 3,
   // Unsupported dtype for this operation.
   RW_ERR_DTYPE = 4,
@@ -116,8 +116,9 @@ rw_status rw_set_isa(const char *name);
 // Worker threads for subsequent calls (1 = the calling thread only).
 void rw_set_threads(uint32_t threads);
 
-// Human-readable description of a status code (static string).
-const char *rw_status_string(rw_status s);
+// Human-readable description of a status code (static string; "unknown status" for values
+// that are not an `rw_status`).
+const char *rw_status_string(int32_t s);
 
 // astropy-compatible sigma clipping (median center, population std, float64 bounds).
 rw_clip rw_clip_sigma(float low, float high, int32_t maxiters);
