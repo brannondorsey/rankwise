@@ -7,6 +7,7 @@ use crate::layout::{collapse, RawMask, RawOut, RawStack};
 use crate::net;
 use crate::netgen;
 use crate::quantile::{quantile_index, Lerp, QIdx, ScipyLinear};
+use crate::rolling::{Rolling, Windows};
 use crate::rows::Trusted;
 use crate::simd::{resolve_isa, Isa};
 use crate::spec::{ArgRank, Combine, DType, NanPolicy, Op, Precision, Rejection};
@@ -340,6 +341,7 @@ pub(crate) fn plan(stack: &RawStack, op: &Op, outs: &[RawOut], mask: Option<&Raw
         skew,
         isa,
         threads: opts.threads.max(1),
+        windows: None,
     })
 }
 
@@ -361,6 +363,9 @@ impl RawStack<'_> {
 
 /// Split the work into units for `threads` workers.
 fn units(job: &Job) -> Vec<Unit> {
+    if job.windows.as_ref().is_some_and(|w| w.roll.count == 0) {
+        return vec![];
+    }
     let rows = job.space.rows();
     let npix = job.space.npix;
     if npix == 0 || rows == 0 {
@@ -387,25 +392,37 @@ fn units(job: &Job) -> Vec<Unit> {
 }
 
 pub(crate) fn execute(job: Trusted<'_>) -> Result<()> {
-    let d = arch::Dispatch::new(job.isa).ok_or(Error::UnsupportedIsa(job.isa.name()))?;
-    let us = units(&job);
-    if us.is_empty() {
+    execute_all(vec![job])
+}
+
+/// Run several jobs (the groups of a grouped reduction) on one set of workers: each worker
+/// takes units from the first job with any left.
+pub(crate) fn execute_all(jobs: Vec<Trusted<'_>>) -> Result<()> {
+    let mut works = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let d = arch::Dispatch::new(job.isa).ok_or(Error::UnsupportedIsa(job.isa.name()))?;
+        let us = units(&job);
+        works.push((d, job.units(us)));
+    }
+    let total: usize = works.iter().map(|w| w.1.len()).sum();
+    if total == 0 {
         return Ok(());
     }
-    let threads = job.threads;
-    let work = job.units(us);
+    let threads = works.iter().map(|w| w.1.job().threads).max().unwrap_or(1);
     let run = || {
-        while let Some((u, io)) = work.take() {
-            arch::run(d, work.job(), io, u);
+        for (d, work) in &works {
+            while let Some((u, io)) = work.take() {
+                arch::run(*d, work.job(), io, u);
+            }
         }
     };
     // WebAssembly without shared memory has no threads: run on the calling thread (callers
     // parallelize with one instance per Web Worker / worker_thread instead).
-    if threads <= 1 || work.len() == 1 || cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
+    if threads <= 1 || total == 1 || cfg!(all(target_family = "wasm", not(target_feature = "atomics"))) {
         run();
         return Ok(());
     }
-    let workers = threads.min(work.len());
+    let workers = threads.min(total);
     // rayon's global pool, at most `threads` workers at once. (Building a ThreadPool here
     // spawned and joined `threads` OS threads on every call.)
     #[cfg(feature = "rayon")]
@@ -445,10 +462,189 @@ pub unsafe fn reduce_raw(
     let job = plan(stack, op, outs, mask, opts)?;
     // Debug builds check that no output overlaps the input, another output or itself.
     #[cfg(debug_assertions)]
-    crate::contract::check(&job, stack, outs, mask);
+    crate::contract::check(&job, stack, outs, mask, None);
     // SAFETY: `job` was planned from these same arguments, and this function's contract is
     // `Trusted::new`'s.
     execute(unsafe { Trusted::new(&job, stack, outs, mask) })
+}
+
+/// Moving-window reduction ([`Rolling`]) over a raw strided stack.
+///
+/// `outs[j]` is output `j` of window 0, laid out over the non-reduced dimensions; window `t`'s
+/// output `j` starts `t * out_window_strides[j]` bytes after it. Supported ops: median,
+/// quantiles, rank selection, min / max / range, IQR, MAD and rejection (without weights or
+/// a rejection map). Missing values are always skipped (as the `nan*` reductions do) and
+/// windows with fewer than `min_count` valid values get NaN (`nodata` for integer outputs).
+/// Normalization takes one scale and offset per frame of the stack. The stack may hold any
+/// number of frames; the window at most [`MAX_FRAMES`].
+///
+/// # Safety
+/// As [`reduce_raw`], with every output's layout extended over all `roll.count` windows.
+/// Debug builds check the overlap part.
+pub unsafe fn reduce_rolling_raw(
+    stack: &RawStack,
+    roll: &Rolling,
+    op: &Op,
+    outs: &[RawOut],
+    out_window_strides: &[isize],
+    opts: &Options,
+) -> Result<()> {
+    let job = plan_rolling(stack, roll, op, outs, out_window_strides, opts)?;
+    #[cfg(debug_assertions)]
+    crate::contract::check(&job, stack, outs, None, Some((roll.count, out_window_strides)));
+    // SAFETY: `job` was planned from these same arguments (its windows from `roll` and
+    // `out_window_strides`), and this function's contract is `Trusted::new`'s.
+    execute(unsafe { Trusted::new(&job, stack, outs, None) })
+}
+
+/// Validate a moving-window reduction and plan it as a stack of one window, then hand it
+/// every frame (normalization is per frame of the whole stack).
+pub(crate) fn plan_rolling(
+    stack: &RawStack,
+    roll: &Rolling,
+    op: &Op,
+    outs: &[RawOut],
+    out_window_strides: &[isize],
+    opts: &Options,
+) -> Result<Job> {
+    let nf = stack.frames.len();
+    let w = roll.window;
+    if nf == 0 {
+        return Err(Error::BadDepth(0));
+    }
+    if w == 0 || w > MAX_FRAMES {
+        return Err(Error::BadDepth(w));
+    }
+    if roll.step == 0 {
+        return Err(Error::Param("rolling step must be at least 1".into()));
+    }
+    if !(1..=w).contains(&roll.min_count) {
+        return Err(Error::Param(format!("min_count must be in 1..={w}, got {}", roll.min_count)));
+    }
+    if out_window_strides.len() != outs.len() {
+        return Err(Error::Shape(format!("{} window strides for {} outputs", out_window_strides.len(), outs.len())));
+    }
+    match op {
+        Op::Median
+        | Op::Quantile(_)
+        | Op::SelectRanks(_)
+        | Op::Min
+        | Op::Max
+        | Op::Range
+        | Op::Iqr { .. }
+        | Op::Mad { .. }
+        | Op::Clip(_) => {}
+        _ => return Err(Error::Param(format!("{op:?} has no moving-window form"))),
+    }
+    if opts.weights.is_some() {
+        return Err(Error::Param("weights do not apply to moving windows".into()));
+    }
+    let mut o = opts.clone();
+    o.nan = NanPolicy::Omit;
+    let norm = match &opts.normalize {
+        Some(z) if z.scale.is_some() || z.offset.is_some() => {
+            let s = z.scale.clone().unwrap_or_else(|| vec![1.0; nf]);
+            let of = z.offset.clone().unwrap_or_else(|| vec![0.0; nf]);
+            if s.len() != nf || of.len() != nf {
+                return Err(Error::Shape(format!("normalization needs {nf} scales and offsets")));
+            }
+            o.normalize = Some(Normalize { scale: Some(vec![1.0; w]), offset: Some(vec![0.0; w]) });
+            Some((s, of))
+        }
+        _ => None,
+    };
+    // Planning reads the frame addresses only to choose a read path, which windows do not use.
+    let frames_w: Vec<*const u8> = (0..w).map(|k| stack.frames[k.min(nf - 1)]).collect();
+    let mut job = plan(&RawStack { frames: &frames_w, ..*stack }, op, outs, None, &o)?;
+    job.norm = norm;
+    job.windows = Some(Windows { roll: *roll, frames: nf, out_ts: out_window_strides.to_vec() });
+    Ok(job)
+}
+
+/// Reduce each group of frames on its own: `groups[g]` lists the frames (indices into
+/// `stack.frames`) of group `g`, and group `g`'s output `j` starts `g * out_group_strides[j]`
+/// bytes after `outs[j]`. Per-frame weights and normalization follow their frames;
+/// arg-variants report positions within the group. All groups run on one set of workers.
+///
+/// # Safety
+/// As [`reduce_raw`], with every output's layout extended over all groups. Debug builds
+/// check the overlap part.
+pub unsafe fn reduce_groups_raw(
+    stack: &RawStack,
+    groups: &[Vec<usize>],
+    op: &Op,
+    outs: &[RawOut],
+    out_group_strides: &[isize],
+    opts: &Options,
+) -> Result<()> {
+    if out_group_strides.len() != outs.len() {
+        return Err(Error::Shape(format!("{} group strides for {} outputs", out_group_strides.len(), outs.len())));
+    }
+    let nf = stack.frames.len();
+    let mut frames = Vec::with_capacity(groups.len());
+    let mut gouts = Vec::with_capacity(groups.len());
+    for (g, idx) in groups.iter().enumerate() {
+        check_group(g, idx, nf)?;
+        frames.push(idx.iter().map(|&k| stack.frames[k]).collect::<Vec<_>>());
+        gouts.push(
+            outs.iter()
+                .zip(out_group_strides)
+                .map(|(o, &gs)| RawOut {
+                    // null stays null ("not requested")
+                    ptr: if o.ptr.is_null() { o.ptr } else { o.ptr.wrapping_offset((g as isize).wrapping_mul(gs)) },
+                    ..*o
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let stacks: Vec<RawStack> = frames.iter().map(|f| RawStack { frames: f, ..*stack }).collect();
+    let mut jobs = Vec::with_capacity(groups.len());
+    for ((st, go), idx) in stacks.iter().zip(&gouts).zip(groups) {
+        jobs.push(plan(st, op, go, None, &group_opts(opts, idx, nf)?)?);
+    }
+    // Groups share the layout (and so `space`): one check covers every group's outputs.
+    #[cfg(debug_assertions)]
+    if let Some(j) = jobs.first() {
+        crate::contract::check(j, stack, outs, None, Some((groups.len(), out_group_strides)));
+    }
+    let mut trusted = Vec::with_capacity(jobs.len());
+    for ((j, st), go) in jobs.iter().zip(&stacks).zip(&gouts) {
+        // SAFETY: each job was planned from its group's frames and outputs; this function's
+        // contract makes every group's frames readable and its outputs writable, and no output
+        // element of one group overlaps anything another group reads or writes.
+        trusted.push(unsafe { Trusted::new(j, st, go, None) });
+    }
+    execute_all(trusted)
+}
+
+/// Fails unless group `g` lists between 1 and `MAX_FRAMES` frames of `nf`.
+pub(crate) fn check_group(g: usize, idx: &[usize], nf: usize) -> Result<()> {
+    if idx.is_empty() {
+        return Err(Error::Param(format!("group {g} has no frames")));
+    }
+    if let Some(&bad) = idx.iter().find(|&&k| k >= nf) {
+        return Err(Error::Param(format!("group {g} names frame {bad} of {nf}")));
+    }
+    Ok(())
+}
+
+/// `opts` for the group of frames `idx` of `nf`: per-frame weights and normalization follow
+/// their frames.
+pub(crate) fn group_opts(opts: &Options, idx: &[usize], nf: usize) -> Result<Options> {
+    let pick = |v: &Option<Vec<f64>>, what: &str| -> Result<Option<Vec<f64>>> {
+        match v {
+            None => Ok(None),
+            Some(v) if v.len() == nf => Ok(Some(idx.iter().map(|&k| v[k]).collect())),
+            Some(v) => Err(Error::Shape(format!("{} {what} for {nf} frames", v.len()))),
+        }
+    };
+    let mut o = opts.clone();
+    o.weights = pick(&opts.weights, "weights")?;
+    o.normalize = match &opts.normalize {
+        Some(z) => Some(Normalize { scale: pick(&z.scale, "scales")?, offset: pick(&z.offset, "offsets")? }),
+        None => None,
+    };
+    Ok(o)
 }
 
 /// Describe how a call would run: ISA, lanes, network size and path.

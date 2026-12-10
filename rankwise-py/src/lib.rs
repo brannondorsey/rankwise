@@ -12,8 +12,9 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyRange, PyRangeMethods};
 use rankwise::{
-    presets, reduce_raw, ArgRank, Center, Clip, Combine, DType, Error, Isa, NanPolicy, Normalize, Op, Options,
-    OutRounding, Precision, QForm, QuantileMethod, QuantileSpec, RawMask, RawOut, RawStack, Rejection, Spread, Staging,
+    presets, reduce_raw, reduce_rolling_raw, ArgRank, Center, Clip, Combine, DType, Error, Isa, NanPolicy, Normalize,
+    Op, Options, OutRounding, Precision, QForm, QuantileMethod, QuantileSpec, RawMask, RawOut, RawStack, Rejection,
+    Rolling, Spread, Staging,
 };
 
 fn err(e: Error) -> PyErr {
@@ -387,11 +388,11 @@ enum Refs {
 impl Refs {
     /// From Python's `frame_src` (an int, every frame in that array, or a list of ints) and
     /// `frame_off` (a `range` or a list of ints). An int with a `range` is read in O(1). Between
-    /// 1 and `MAX_FRAMES` frames, checked before anything is collected.
-    fn parse(src: &Bound<'_, PyAny>, off: &Bound<'_, PyAny>) -> PyResult<Refs> {
+    /// 1 and `max` frames, checked before anything is collected.
+    fn parse(src: &Bound<'_, PyAny>, off: &Bound<'_, PyAny>, max: usize) -> PyResult<Refs> {
         let n = off.len()?;
-        if n == 0 || n > rankwise::MAX_FRAMES {
-            return Err(PyValueError::new_err(format!("1 to {} frames, got {n}", rankwise::MAX_FRAMES)));
+        if n == 0 || n > max {
+            return Err(PyValueError::new_err(format!("1 to {max} frames, got {n}")));
         }
         if let (Ok(r), Ok(i)) = (off.cast::<PyRange>(), src.extract::<usize>()) {
             return Ok(Refs::Uniform { src: i, start: r.start()?, step: r.step()?, n });
@@ -496,10 +497,12 @@ fn reduce(
     let op = parse_op(op)?;
     let opts = parse_opts(opts)?;
     let dt = dtype(in_dtype)?;
-    let frames = Refs::parse(frame_src, frame_off)?;
+    let frames = Refs::parse(frame_src, frame_off, rankwise::MAX_FRAMES)?;
     let out_dts: Vec<DType> = outs.iter().map(|o| dtype(&o.1)).collect::<PyResult<_>>()?;
     let mask_parsed = match &mask {
-        Some((arrs, m_src, m_off, name, st)) => Some((arrs, Refs::parse(m_src, m_off)?, dtype(name)?, st)),
+        Some((arrs, m_src, m_off, name, st)) => {
+            Some((arrs, Refs::parse(m_src, m_off, rankwise::MAX_FRAMES)?, dtype(name)?, st))
+        }
         None => None,
     };
     // At least one array is written, and each written layout has distinct elements inside its
@@ -565,6 +568,79 @@ fn reduce(
     .map_err(err)
 }
 
+/// Moving-window reduction over frames given as for `reduce`, any number of them. Output `j`
+/// is the array holding every window's result: window 0 laid out as `strides` over `shape`
+/// from its element 0, window `t` `t * tstrides[j]` bytes after it. Every window of every
+/// output is checked against that array, as `reduce` checks its outputs.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (op, in_dtype, src, frame_src, frame_off, shape, strides, outs, tstrides, opts, window, start, step,
+                    count, min_count))]
+fn rolling(
+    py: Python<'_>,
+    op: &Bound<'_, PyDict>,
+    in_dtype: &str,
+    src: Vec<Bound<'_, PyAny>>,
+    frame_src: &Bound<'_, PyAny>,
+    frame_off: &Bound<'_, PyAny>,
+    shape: Vec<usize>,
+    strides: Vec<isize>,
+    outs: Vec<OutSpec<'_>>,
+    tstrides: Vec<isize>,
+    opts: &Bound<'_, PyDict>,
+    window: usize,
+    start: isize,
+    step: usize,
+    count: usize,
+    min_count: usize,
+) -> PyResult<()> {
+    // As in `reduce`: the caller's Python code can run only before the first `span`.
+    let op = parse_op(op)?;
+    let opts = parse_opts(opts)?;
+    let dt = dtype(in_dtype)?;
+    let frames = Refs::parse(frame_src, frame_off, usize::MAX)?;
+    let out_dts: Vec<DType> = outs.iter().map(|o| dtype(&o.1)).collect::<PyResult<_>>()?;
+    if tstrides.len() != outs.len() {
+        return Err(PyValueError::new_err("one window stride per output"));
+    }
+    if outs.iter().all(|o| o.0.is_none()) {
+        return Err(PyValueError::new_err("no output"));
+    }
+    let roll = Rolling { window, start, step, count, min_count };
+
+    let mut reg = Regions { all: vec![] };
+    let faddr = frames.place(&mut reg, &spans(&src)?, &shape, &strides, dt, 0)?;
+    let mut outs_raw: Vec<(usize, DType, Vec<isize>)> = Vec::with_capacity(outs.len());
+    for (j, (((arr, _, st), &d), &ts)) in outs.iter().zip(&out_dts).zip(&tstrides).enumerate() {
+        let addr = match arr {
+            None => 0,
+            Some(a) => {
+                // every window: one more dimension
+                let (mut sh, mut stw) = (shape.clone(), st.clone());
+                sh.push(count);
+                stw.push(ts);
+                if self_overlaps(&sh, &stw, d.size()) {
+                    return Err(PyValueError::new_err("an output overlaps itself"));
+                }
+                reg.add(&span(a)?, 0, &sh, &stw, d, 1 + j)?.0
+            }
+        };
+        outs_raw.push((addr, d, st.clone()));
+    }
+    reg.check()?;
+    py.detach(move || {
+        let ptr = core::ptr::with_exposed_provenance_mut::<u8>;
+        let fptrs: Vec<*const u8> = faddr.iter().map(|&a| ptr(a) as *const u8).collect();
+        let stack = RawStack { dtype: dt, frames: &fptrs, shape: &shape, strides: &strides };
+        let raw_outs: Vec<RawOut> =
+            outs_raw.iter().map(|(a, dtype, st)| RawOut { ptr: ptr(*a), dtype: *dtype, strides: st }).collect();
+        // SAFETY: as in `reduce`; every output's layout was checked with all `count` windows
+        // (the extra dimension `tstrides`), which is how the kernels walk it.
+        unsafe { reduce_rolling_raw(&stack, &roll, &op, &raw_outs, &tstrides, &opts) }
+    })
+    .map_err(err)
+}
+
 #[pyfunction]
 fn available_isas() -> Vec<&'static str> {
     Isa::available().into_iter().map(|i| i.name()).collect()
@@ -613,7 +689,7 @@ fn describe(
     let op = parse_op(op)?;
     let opts = parse_opts(opts)?;
     let dt = dtype(in_dtype)?;
-    let frames = Refs::parse(frame_src, frame_off)?;
+    let frames = Refs::parse(frame_src, frame_off, rankwise::MAX_FRAMES)?;
     // checked like `reduce`'s, though only the addresses' alignment and cache-set bits matter
     let addrs = frames.place(&mut Regions { all: vec![] }, &spans(&src)?, &shape, &strides, dt, 0)?;
     let fptrs: Vec<*const u8> = addrs.iter().map(|&a| core::ptr::without_provenance::<u8>(a)).collect();
@@ -624,6 +700,7 @@ fn describe(
 #[pymodule]
 fn _rankwise(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(reduce, m)?)?;
+    m.add_function(wrap_pyfunction!(rolling, m)?)?;
     m.add_function(wrap_pyfunction!(available_isas, m)?)?;
     m.add_function(wrap_pyfunction!(set_isa, m)?)?;
     m.add_function(wrap_pyfunction!(current_isa, m)?)?;

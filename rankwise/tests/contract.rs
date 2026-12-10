@@ -79,7 +79,7 @@ fn rejection_map_beside_the_input() {
 /// Contiguous layouts are checked by extent at any size: an in-place output over 4 Mi pixels
 /// (beyond the element-level cap) still panics.
 #[test]
-#[should_panic(expected = "output 0 overlaps input frame 0")]
+#[should_panic(expected = "output 0 overlaps input frame")]
 fn in_place_output_of_a_large_call() {
     let (n, npix) = (4usize, 1usize << 20);
     let mut store = vec![0f32; n * npix];
@@ -243,4 +243,54 @@ fn random_layouts_against_brute_force() {
         }
     }
     assert!(legal > 1000 && illegal > 1000, "legal {legal}, illegal {illegal}");
+}
+
+/// A rolling median of the `N` frames of `store` whose window-0 output starts at `at`, windows
+/// `step` elements apart (pixels one element apart).
+fn rolling(store: &mut [f32], at: usize, step: isize) {
+    let base = store.as_mut_ptr();
+    let frames: Vec<*const u8> = (0..N).map(|k| base.wrapping_add(k * NPIX) as *const u8).collect();
+    let (shape, strides) = ([NPIX], [4isize]);
+    let stack = RawStack { dtype: DType::F32, frames: &frames, shape: &shape, strides: &strides };
+    let raws = [RawOut { ptr: base.wrapping_add(at) as *mut u8, dtype: DType::F32, strides: &strides }];
+    let opts = Options { isa: Some(Isa::Scalar), ..Default::default() };
+    // SAFETY: as in `run`.
+    unsafe { reduce_rolling_raw(&stack, &Rolling::trailing(2, N), &Op::Median, &raws, &[step * 4], &opts) }.unwrap();
+}
+
+#[test]
+fn rolling_windows_after_the_frames_pass() {
+    // N windows of NPIX right after the frames
+    let mut s: Vec<f32> = (0..2 * N * NPIX).map(|i| i as f32).collect();
+    rolling(&mut s, N * NPIX, NPIX as isize);
+}
+
+#[test]
+#[should_panic(expected = "output 0 overlaps input frame")]
+fn rolling_window_reaches_a_frame() {
+    // window 0 is past the frames, but windows step backwards into them
+    let mut s: Vec<f32> = (0..2 * N * NPIX).map(|i| i as f32).collect();
+    rolling(&mut s, N * NPIX, -(NPIX as isize));
+}
+
+#[test]
+#[should_panic(expected = "output 0 overlaps itself")]
+fn rolling_windows_overlap_each_other() {
+    let mut s: Vec<f32> = (0..2 * N * NPIX).map(|i| i as f32).collect();
+    rolling(&mut s, N * NPIX, 1);
+}
+
+#[test]
+#[should_panic(expected = "output 0 overlaps itself")]
+fn group_outputs_overlap_each_other() {
+    let mut s = store();
+    let base = s.as_mut_ptr();
+    let frames: Vec<*const u8> = (0..N).map(|k| base.wrapping_add(k * NPIX) as *const u8).collect();
+    let (shape, strides) = ([NPIX], [4isize]);
+    let stack = RawStack { dtype: DType::F32, frames: &frames, shape: &shape, strides: &strides };
+    let raws = [RawOut { ptr: base.wrapping_add(N * NPIX) as *mut u8, dtype: DType::F32, strides: &strides }];
+    let opts = Options { isa: Some(Isa::Scalar), ..Default::default() };
+    // two groups whose outputs are 2 pixels apart: they share NPIX - 2 elements
+    // SAFETY: as in `run`.
+    unsafe { reduce_groups_raw(&stack, &[vec![0, 2], vec![1]], &Op::Median, &raws, &[8], &opts) }.unwrap();
 }

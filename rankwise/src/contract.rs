@@ -46,16 +46,26 @@ struct Layout {
 }
 
 /// Panics if a written element overlaps a read element or another written element, as
-/// `job`'s collapsed layout walks them. `job` must be planned from these arguments.
-pub(crate) fn check(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) {
+/// `job`'s collapsed layout walks them. `job` must be planned from these arguments. `outer`
+/// adds one more dimension to every output: `(count, byte step per output)` (moving windows,
+/// or groups each planned as a job of their own over the same layout).
+pub(crate) fn check(
+    job: &Job,
+    stack: &RawStack,
+    outs: &[RawOut],
+    mask: Option<&RawMask>,
+    outer: Option<(usize, &[isize])>,
+) {
     let sp = &job.space;
     let per_frame = sp.rows().saturating_mul(sp.npix);
-    if per_frame == 0 {
+    let (count, steps) = outer.unwrap_or((1, &[]));
+    if per_frame == 0 || count == 0 {
         return;
     }
+    let step = |j: usize| steps.get(j).copied().unwrap_or(0);
     // 1. Extents, at any size. Two dense layouts whose extents meet share a byte. If no written
     //    extent meets another extent and every written layout is distinct, nothing overlaps.
-    let all = layouts(job, stack, outs, mask);
+    let all = layouts(job, stack, outs, mask, count, &step);
     let mut undecided = all.iter().any(|l| l.who.writes() && !l.distinct);
     let mut by_lo: Vec<&Layout> = all.iter().collect();
     by_lo.sort_unstable_by_key(|l| l.lo);
@@ -73,10 +83,12 @@ pub(crate) fn check(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&
         return;
     }
     // 2. Element by element, for what extents cannot decide (layouts that interleave).
-    if per_frame.saturating_mul(all.len()) > MAX_CHECKED {
+    let n_out = outs.iter().filter(|o| !o.ptr.is_null()).count();
+    let per_pixel = (all.len() - n_out).saturating_add(n_out.saturating_mul(count));
+    if per_frame.saturating_mul(per_pixel) > MAX_CHECKED {
         return;
     }
-    let mut elems: Vec<(usize, usize, Who)> = Vec::with_capacity(per_frame * all.len());
+    let mut elems: Vec<(usize, usize, Who)> = Vec::with_capacity(per_frame * per_pixel);
     let isz = stack.dtype.size();
     let mut out_off = vec![0isize; outs.len()];
     for r in 0..sp.rows() {
@@ -87,8 +99,10 @@ pub(crate) fn check(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&
                 elems.push((a, end(a, isz), Who::Frame(k)));
             }
             for (j, o) in outs.iter().enumerate().filter(|(_, o)| !o.ptr.is_null()) {
-                let a = at(o.ptr.addr(), out_off[j] + p * sp.out_ps[j]);
-                elems.push((a, end(a, o.dtype.size()), Who::Output(j)));
+                for t in 0..count as isize {
+                    let a = at(o.ptr.addr(), out_off[j] + p * sp.out_ps[j] + t * step(j));
+                    elems.push((a, end(a, o.dtype.size()), Who::Output(j)));
+                }
             }
             if let Some(m) = mask {
                 for (k, &f) in m.frames.iter().enumerate() {
@@ -135,8 +149,16 @@ fn fail(a: Who, b: Who) -> ! {
     }
 }
 
-/// Every frame, output and rejection-map frame as `job.space` walks it.
-fn layouts(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) -> Vec<Layout> {
+/// Every frame, output and rejection-map frame as `job.space` walks it (outputs `count` times,
+/// `step(j)` bytes apart).
+fn layouts(
+    job: &Job,
+    stack: &RawStack,
+    outs: &[RawOut],
+    mask: Option<&RawMask>,
+    count: usize,
+    step: &dyn Fn(usize) -> isize,
+) -> Vec<Layout> {
     let sp = &job.space;
     // (count, byte stride) of every dimension, the row last
     let dims = |outer: &[isize], ps: isize| -> Vec<(usize, isize)> {
@@ -171,7 +193,9 @@ fn layouts(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>)
         all.push(layout(Who::Frame(k), f.addr(), &din, stack.dtype.size()));
     }
     for (j, o) in outs.iter().enumerate().filter(|(_, o)| !o.ptr.is_null()) {
-        all.push(layout(Who::Output(j), o.ptr.addr(), &dims(&sp.outer_out[j], sp.out_ps[j]), o.dtype.size()));
+        let mut d = dims(&sp.outer_out[j], sp.out_ps[j]);
+        d.insert(0, (count, step(j)));
+        all.push(layout(Who::Output(j), o.ptr.addr(), &d, o.dtype.size()));
     }
     if let Some(m) = mask {
         let d = dims(&sp.outer_mask, sp.mask_ps);

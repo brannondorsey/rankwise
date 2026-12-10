@@ -1,7 +1,8 @@
 //! Safe API over frame lists: one slice per frame, every slice the same length.
 
 use crate::layout::{RawMask, RawOut, RawStack};
-use crate::plan::{execute, plan, Options};
+use crate::plan::{check_group, execute, execute_all, group_opts, plan, plan_rolling, Options};
+use crate::rolling::Rolling;
 use crate::rows::Trusted;
 use crate::spec::{Clip, DType, NanPolicy, Op, QForm, QuantileSpec};
 use crate::{Error, Result};
@@ -138,6 +139,142 @@ pub fn reduce_frames<T: Sample>(
     let job = plan(&stack, op, &raws, mask.is_some().then_some(&rm), opts)?;
     // The plan only described the layout; the borrows themselves are what `execute` touches.
     execute(Trusted::borrowed(&job, frames, outs, mask))
+}
+
+/// Check that `frames` are at least one, all one length; return that length.
+fn frame_len<T: Sample>(frames: &[&[T]]) -> Result<usize> {
+    let npix = frames.first().ok_or(Error::BadDepth(0))?.len();
+    if let Some(i) = frames.iter().position(|f| f.len() != npix) {
+        return Err(Error::Shape(format!("frame {i} has {} pixels, frame 0 has {npix}", frames[i].len())));
+    }
+    Ok(npix)
+}
+
+/// `frames` as a one-dimensional raw stack (the addresses only describe the layout to the
+/// planner; the borrows are what runs).
+fn with_stack<T: Sample, R>(frames: &[&[T]], npix: usize, f: impl FnOnce(&RawStack) -> R) -> R {
+    let ptrs: Vec<*const u8> = frames.iter().map(|f| f.as_ptr() as *const u8).collect();
+    let shape = [npix];
+    let strides = [core::mem::size_of::<T>() as isize];
+    f(&RawStack { dtype: T::DTYPE, frames: &ptrs, shape: &shape, strides: &strides })
+}
+
+/// Check that every requested output holds `per` results of `npix` values; return their raw
+/// forms (layout only).
+fn batch_outs(outs: &mut [Out], per: usize, npix: usize) -> Result<Vec<RawOut<'static>>> {
+    let mut raws = Vec::with_capacity(outs.len());
+    for (j, o) in outs.iter_mut().enumerate() {
+        let (r, len) = o.raw();
+        if let Some(l) = len {
+            if Some(l) != per.checked_mul(npix) {
+                return Err(Error::Shape(format!("output {j} has {l} elements, expected {per} × {npix}")));
+            }
+        }
+        raws.push(r);
+    }
+    Ok(raws)
+}
+
+/// Moving-window reduction over a list of frames. Each output holds `roll.count` windows of
+/// `npix` values, window `t` at `[t * npix .. (t + 1) * npix]`. See [`Rolling`]. The list may
+/// hold any number of frames; the window at most [`crate::MAX_FRAMES`].
+///
+/// ```
+/// use rankwise::{rolling_frames, Op, Options, Out, Rolling};
+/// let frames: Vec<Vec<f32>> = (0..6).map(|k| vec![k as f32; 2]).collect();
+/// let views: Vec<&[f32]> = frames.iter().map(|f| f.as_slice()).collect();
+/// let mut out = vec![0f32; 6 * 2];
+/// // trailing median of 3 frames; the first two windows are short
+/// rolling_frames(&views, &Rolling::trailing(3, 6), &Op::Median, &mut [Out::F32(&mut out)], &Options::default()).unwrap();
+/// assert!(out[0].is_nan() && out[2].is_nan());
+/// assert_eq!(&out[4..], &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]);
+/// ```
+pub fn rolling_frames<T: Sample>(
+    frames: &[&[T]],
+    roll: &Rolling,
+    op: &Op,
+    outs: &mut [Out],
+    opts: &Options,
+) -> Result<()> {
+    let npix = frame_len(frames)?;
+    let raws = batch_outs(outs, roll.count, npix)?;
+    let steps: Vec<isize> = raws.iter().map(|r| (npix * r.dtype.size()) as isize).collect();
+    let job = with_stack(frames, npix, |st| plan_rolling(st, roll, op, &raws, &steps, opts))?;
+    execute(Trusted::borrowed(&job, frames, outs, None))
+}
+
+/// Reduce groups of frames: `labels[k]` is frame `k`'s group (`0..ngroups`, every group
+/// non-empty). Each output holds `ngroups` results of `npix` values, group `g` at
+/// `[g * npix .. (g + 1) * npix]`. Returns `ngroups`. All groups run on one set of workers.
+///
+/// ```
+/// use rankwise::{group_frames, Op, Options, Out};
+/// let frames: Vec<Vec<f32>> = (0..6).map(|k| vec![k as f32; 2]).collect();
+/// let views: Vec<&[f32]> = frames.iter().map(|f| f.as_slice()).collect();
+/// let mut out = vec![0f32; 2 * 2];
+/// // even and odd frames
+/// let g = group_frames(&views, &[0, 1, 0, 1, 0, 1], &Op::Median, &mut [Out::F32(&mut out)], &Options::default()).unwrap();
+/// assert_eq!(g, 2);
+/// assert_eq!(out, vec![2.0, 2.0, 3.0, 3.0]);
+/// ```
+pub fn group_frames<T: Sample>(
+    frames: &[&[T]],
+    labels: &[usize],
+    op: &Op,
+    outs: &mut [Out],
+    opts: &Options,
+) -> Result<usize> {
+    let npix = frame_len(frames)?;
+    let nf = frames.len();
+    if labels.len() != nf {
+        return Err(Error::Shape(format!("{} labels for {nf} frames", labels.len())));
+    }
+    let ng = labels.iter().max().map_or(0, |&m| m + 1);
+    let mut groups = vec![Vec::new(); ng];
+    for (k, &g) in labels.iter().enumerate() {
+        groups[g].push(k);
+    }
+    for (g, idx) in groups.iter().enumerate() {
+        check_group(g, idx, nf)?;
+    }
+    batch_outs(outs, ng, npix)?;
+    // Each group's frames, and its own part of every output.
+    let gframes: Vec<Vec<&[T]>> = groups.iter().map(|idx| idx.iter().map(|&k| frames[k]).collect()).collect();
+    let mut gouts: Vec<Vec<Out>> = (0..ng).map(|_| Vec::with_capacity(outs.len())).collect();
+    for o in outs.iter_mut() {
+        split_out(o, npix, &mut gouts);
+    }
+    let mut jobs = Vec::with_capacity(ng);
+    for ((fr, go), idx) in gframes.iter().zip(&mut gouts).zip(&groups) {
+        let raws: Vec<RawOut> = go.iter_mut().map(|o| o.raw().0).collect();
+        let o = group_opts(opts, idx, nf)?;
+        jobs.push(with_stack(fr, npix, |st| plan(st, op, &raws, None, &o))?);
+    }
+    let trusted = jobs.iter().zip(&gframes).zip(&mut gouts).map(|((j, fr), go)| Trusted::borrowed(j, fr, go, None));
+    execute_all(trusted.collect())?;
+    Ok(ng)
+}
+
+/// Push part `g` (`npix` values) of `o` onto `dst[g]`, for every `g`.
+fn split_out<'a>(o: &'a mut Out<'_>, npix: usize, dst: &mut [Vec<Out<'a>>]) {
+    macro_rules! split {
+        ($s:expr, $v:ident) => {{
+            let mut rest: &'a mut [_] = $s;
+            for d in dst.iter_mut() {
+                let (head, tail) = core::mem::take(&mut rest).split_at_mut(npix);
+                d.push(Out::$v(head));
+                rest = tail;
+            }
+        }};
+    }
+    match o {
+        Out::F32(s) => split!(s, F32),
+        Out::F64(s) => split!(s, F64),
+        Out::U16(s) => split!(s, U16),
+        Out::I32(s) => split!(s, I32),
+        Out::I64(s) => split!(s, I64),
+        Out::None => dst.iter_mut().for_each(|d| d.push(Out::None)),
+    }
 }
 
 /// `np.median(stack, axis=0)` over a list of frames.

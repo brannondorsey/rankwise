@@ -89,9 +89,10 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
     lanes (checked size and alignment), and loads/stores are bounds-checked copies that
     compile to plain vector moves. Buffers, the staging tile, the skew ring and scratch are
     typed `Vec`s; comparator networks index slices (the generated networks take `&mut [V; N]`).
-  * *Caller memory.* `reduce_raw` is the one place a contract on caller memory enters
-    (`rows::Trusted::new`; `reduce_frames` builds the same `Trusted` from its borrows, below);
-    `rows.rs` turns it into row views whose reads and writes check the pixel range first. The
+  * *Caller memory.* `reduce_raw` (with its moving-window and grouped forms,
+    `reduce_rolling_raw` and `reduce_groups_raw`) is the one place a contract on caller memory
+    enters (`rows::Trusted::new`; `reduce_frames` builds the same `Trusted` from its borrows,
+    below); `rows.rs` turns it into row views whose reads and writes check the pixel range first. The
     direct path borrows frames as slices, so misaligned frames are staged instead. The
     caller's addresses stay pointers from `reduce_raw`'s arguments (or the borrowed slices) to
     every access (no integer is turned back into a pointer, so Miri's strict-provenance mode
@@ -101,7 +102,8 @@ n ≤ 20: full sorts, pruned selections and the bitonic merger.
     argument is written down. Every output and rejection-map element the engine writes goes
     through one function, `OutRow::write`, after it checks the pixel range and the element
     size; rejection-map rows are `bool` rows, so every write to them is 0 or 1.
-    `reduce_frames` takes no contract on faith: `Trusted::borrowed` builds the same views from
+    `reduce_frames` (and `rolling_frames`, `group_frames`) takes no contract on faith:
+    `Trusted::borrowed` builds the same views from
     its borrowed slices, without `unsafe`, after checking that the plan reaches only their
     elements. Its element type is a `Sample`, a sealed trait (`f32`, `f64`, `u16`), so the
     dtype the engine reads is the slices' own.
@@ -181,6 +183,42 @@ Precision: center, spread and bounds run in float64 by default, as astropy's C c
 `precision="f32"` runs them in float32: about 15% faster on this machine, and decisions can
 differ from astropy where a value sits within rounding of a bound (1 pixel in 4.2 M in the
 benchmark).
+
+## Moving windows and groups
+
+`rolling.rs` keeps every lane's window sorted (an L1/L2-resident buffer of `w` vectors per
+block) and moves it one frame at a time with a single branch-free pass that deletes the value
+leaving and inserts the value entering: with `d[j] = s[j] < out ? s[j] : s[j + 1]` (the window
+without `out`), the new window is `e[j] = min(max(d[j − 1], in), d[j])`, a compare, a blend, a
+max and a min per rank, about `4w` vector operations instead of a sort of `w`. Because the
+window stays fully sorted, every static epilogue (median, all quantile methods with per-lane
+counts, ranks, IQR, MAD, rejection) runs on it unchanged; when `step` makes sliding cost more
+than a sort, each window is sorted from scratch with the full network.
+
+Frames past either end and missing values (NaN, `nodata`; ±inf too for rejection) enter as
++inf and are not counted, so they sit at the top of the window like the missing values of the
+`nan*` reductions. Outputs with fewer than `min_count` non-NaN values (xarray's count, ±inf
+included even for rejection) are overwritten with NaN (`nodata` in integer outputs). This is
+xarray's `rolling` (NaN padding, `nan*` reductions, `min_periods`) by construction; uint8 and
+uint16 data sort as float32, as xarray promotes them when it pads. Pixels go in tiles: each
+frame that enters is copied, the tile's run of pixels, into a ring of `w + 1` frames, and the
+windows of all the tile's blocks advance together. With the frame axis innermost (xarray's
+`apply_ufunc` layout) that copy reads one value per pixel, about 1.6× slower than frames
+outermost. Threads split pixels, not time, so long series over few pixels run on one thread.
+
+Grouped reductions need nothing new in the kernel: a group is a stack of frame pointers.
+`reduce_groups_raw` plans every group and runs all their units on one set of workers; the
+Python `groupby_reduce` calls the named function on each group's frames (views), so each group
+gets exactly that function's semantics.
+
+Both stay inside the engine's memory model: no `unsafe` beyond the entry points. A window
+job's outputs carry one more dimension (window `t` is `t` steps from window 0), which
+`Trusted` vouches for along with the rest of the layout; each unit writes its own pixels of
+every window through `RowIo::window`'s `OutRow` views, and frames enter the ring through
+`InRows::stage_frames`. A grouped call is one `Trusted` per group over its own part of the
+outputs, drained by one set of workers (`execute_all`). Debug builds check the extra dimension
+with the rest of `reduce_raw`'s contract, the Python extension checks every window against
+the result array, and the C functions refuse outputs that reach a frame.
 
 ## Memory layout, deep stacks and the power-of-two stride
 
