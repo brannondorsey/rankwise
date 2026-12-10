@@ -9,6 +9,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# Every build here uses the `ci` profile (Cargo.toml): release codegen without fat LTO. Steps in a
+# job pass the same features so cargo builds the rankwise library once per job, not once per step.
+# Release and benchmark builds (release.yml, wheels.yml, npm.yml) keep the full `release` profile.
+
 jobs:
   rust:
     name: Rust · ${{ matrix.os }}
@@ -21,13 +25,55 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Which ISAs this runner has
-        run: cargo run --release -q -p rankwise --example describe
+        run: cargo run --profile ci -q -p rankwise --features ndarray --example describe
       - name: Tests (0-1 principle networks, oracle on every available ISA)
-        run: cargo test --release -p rankwise --features ndarray
+        run: cargo test --profile ci -p rankwise --features ndarray
       - name: C ABI tests
-        run: cargo test --release -p rankwise-capi
+        run: cargo test --profile ci -p rankwise-capi --features rankwise/ndarray
       - name: Forced scalar fallback
-        run: cargo test --release -p rankwise --test oracle
+        run: cargo test --profile ci -p rankwise --features ndarray --test oracle
+        env:
+          RANKWISE_ISA: scalar
+
+  debug:
+    name: Debug assertions (oracle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests with debug assertions and the standard library's UB checks
+        run: cargo test -p rankwise --tests
+        env:
+          # unoptimized, the deep unrolled networks need more than the default thread stack
+          RUST_MIN_STACK: "268435456"
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    env:
+      # Miri hides the host environment: forward the ISA choice. Strict provenance: caller
+      # addresses stay pointers all the way to each access, so an integer-to-pointer cast fails.
+      MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-env-forward=RANKWISE_ISA
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo miri setup
+      # Miri checks every read and write for bounds, alignment and provenance and detects data
+      # races. rankwise/tests/miri.rs covers each way the engine touches caller memory; the C ABI
+      # tests cover its overlap checks.
+      - name: Core, portable ISA (unit tests and tests/miri.rs)
+        run: cargo miri test -p rankwise --lib --test miri
+        env:
+          RANKWISE_ISA: scalar
+      - name: Core, AVX2 (the hardware rank gathers are `unsafe`)
+        run: cargo miri test -p rankwise --test miri
+        env:
+          RANKWISE_ISA: avx2
+          RUSTFLAGS: -C target-feature=+avx2
+      - name: C ABI
+        run: cargo miri test -p rankwise-capi
         env:
           RANKWISE_ISA: scalar
 
@@ -48,6 +94,81 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --features rankwise/ndarray -- -D warnings
+
+  js:
+    name: JavaScript · native + WebAssembly · Node, Bun, Deno, Chromium
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown, wasm32-wasip1
+          components: clippy
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - uses: oven-sh/setup-bun@v2
+      - uses: denoland/setup-deno@v2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Clippy (wasm32 portable and simd128, Node-API addon)
+        run: |
+          cargo clippy -p rankwise -p rankwise-js --target wasm32-unknown-unknown -- -D warnings
+          RUSTFLAGS="-C target-feature=+simd128" cargo clippy -p rankwise -p rankwise-js --target wasm32-unknown-unknown --target-dir target/simd -- -D warnings
+          cargo clippy -p rankwise-js --features node -- -D warnings
+      - name: Oracle tests on wasm32 + simd128 (simd128 against the portable kernels, under Node's WASI)
+        run: cargo test --profile ci -p rankwise --target wasm32-wasip1
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: node ${{ github.workspace }}/rankwise-js/scripts/wasi-run.mjs
+      - name: Build both WebAssembly modules and the addon
+        run: node rankwise-js/scripts/build.mjs --all --dev
+      - name: NumPy / SciPy / astropy references
+        run: |
+          pip install -r conformance/requirements.txt
+          python rankwise-js/test/make_fixtures.py
+      - name: Node (backend selection, native and WebAssembly conformance)
+        run: node rankwise-js/test/api.test.mjs && node rankwise-js/test/conformance.test.mjs
+      - name: Bun
+        run: bun rankwise-js/test/api.test.mjs && bun rankwise-js/test/conformance.test.mjs
+      - name: Deno
+        run: deno run -A rankwise-js/test/api.test.mjs && deno run -A rankwise-js/test/conformance.test.mjs
+      - name: Install from a local registry (npm and bun pick one addon; fallback; browser bundle)
+        run: node rankwise-js/test/package.test.mjs
+      - name: Chromium
+        working-directory: rankwise-js
+        run: |
+          npm install --no-save playwright@1.63.0
+          npx playwright install --with-deps chromium
+          node test/browser.mjs
+      - name: Examples
+        run: |
+          node examples/js/node-stack.mjs /tmp/stack
+          bun examples/js/bun-server.ts --selftest
+      - name: Benchmark smoke run
+        working-directory: rankwise-js
+        run: npm ci && node bench/bench.mjs --quick
+
+  addon:
+    name: Node-API addon · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Build the addon and the WebAssembly modules
+        run: node rankwise-js/scripts/build.mjs --all --dev
+      - name: Backend selection and both backends (API tests)
+        run: node rankwise-js/test/api.test.mjs
 
   header:
     name: C header is up to date
@@ -77,7 +198,7 @@ jobs:
         shell: bash
         run: |
           pip install "maturin>=1.5,<2"
-          maturin build --release -m rankwise-py/Cargo.toml -o dist
+          maturin build --profile ci -m rankwise-py/Cargo.toml -o dist
           pip install --no-index --find-links dist rankwise
       - name: Conformance suite (every ISA the runner supports)
         run: python -m pytest conformance -q

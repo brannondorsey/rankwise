@@ -11,7 +11,7 @@
    "scalar"
   ],
   "python": "3.13.18",
-  "date": "2026-11-09"
+  "date": "2026-11-29"
  },
  "scenes": 90,
  "side": 2048,
@@ -30,48 +30,48 @@
    "tool": "rankwise \u00b7 AVX-512 (uint16, nodata=0)",
    "op": "median",
    "family": "rankwise",
-   "seconds": 0.2314615169998433,
-   "ns_per_px": 55.18472599979479,
+   "seconds": 0.21095766200005528,
+   "ns_per_px": 50.296226024640866,
    "identical": true
   },
   {
    "tool": "rankwise \u00b7 AVX2 (uint16, nodata=0)",
    "op": "median",
    "family": "rankwise",
-   "seconds": 0.32489299299959384,
-   "ns_per_px": 77.46052575101706,
+   "seconds": 0.285752434999722,
+   "ns_per_px": 68.12868952744532,
    "identical": true
   },
   {
    "tool": "rankwise \u00b7 portable (uint16, nodata=0)",
    "op": "median",
    "family": "rankwise",
-   "seconds": 1.073586456999692,
-   "ns_per_px": 255.9629576205473,
+   "seconds": 0.8970140639999045,
+   "ns_per_px": 213.86481857297528,
    "identical": true
   },
   {
    "tool": "NumPy 2.5 nanmedian (float32)",
    "op": "median",
    "family": "competitor",
-   "seconds": 20.555304363999312,
-   "ns_per_px": 4900.766459464863,
+   "seconds": 24.461792609999975,
+   "ns_per_px": 5832.145836353296,
    "identical": true
   },
   {
    "tool": "Bottleneck 1.6 nanmedian (float32)",
    "op": "median",
    "family": "competitor",
-   "seconds": 4.910441232001176,
-   "ns_per_px": 1170.7404212954464,
+   "seconds": 5.177011882999977,
+   "ns_per_px": 1234.295817136759,
    "identical": true
   },
   {
    "tool": "numbagg 0.9 nanmedian (float32)",
    "op": "median",
    "family": "competitor",
-   "seconds": 20.736673694000274,
-   "ns_per_px": 4944.008277416295,
+   "seconds": 22.45158827100022,
+   "ns_per_px": 5352.875774145178,
    "identical": true
   }
  ]

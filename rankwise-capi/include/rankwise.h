@@ -20,7 +20,7 @@ typedef enum {
   RW_ERR_DEPTH = 1,
   // Sizes disagree.
   RW_ERR_SHAPE = 2,
-  // A parameter is out of range.
+  // A parameter is out of range, or an output overlaps a frame or another output.
   RW_ERR_PARAM = 3,
   // Unsupported dtype for this operation.
   RW_ERR_DTYPE = 4,
@@ -116,8 +116,9 @@ rw_status rw_set_isa(const char *name);
 // Worker threads for subsequent calls (1 = the calling thread only).
 void rw_set_threads(uint32_t threads);
 
-// Human-readable description of a status code (static string).
-const char *rw_status_string(rw_status s);
+// Human-readable description of a status code (static string; "unknown status" for values
+// that are not an `rw_status`).
+const char *rw_status_string(int32_t s);
 
 // astropy-compatible sigma clipping (median center, population std, float64 bounds).
 rw_clip rw_clip_sigma(float low, float high, int32_t maxiters);
@@ -173,8 +174,8 @@ rw_status rw_quantile_f32_f64(const float *const *frames,
 // the `window` frames ending at frame `t` (centered on it when `center` != 0); frames past
 // either end and NaN are skipped, and windows with fewer than `min_count` valid values give
 // NaN. With `step` > 1 only every `step`-th output is computed. `out` holds
-// `ceil(n / step)` windows of `npix` floats, one after another. `n` may exceed
-// `RW_MAX_FRAMES`; `window` may not.
+// `ceil(n / step)` windows of `npix` floats, one after another, and must not overlap a
+// frame. `n` may exceed `RW_MAX_FRAMES`; `window` may not.
 rw_status rw_rolling_median_f32(const float *const *frames,
                                 size_t n,
                                 size_t npix,
@@ -187,7 +188,7 @@ rw_status rw_rolling_median_f32(const float *const *frames,
 // Moving-window quantiles of float32 frames, `np.nanquantile` of each window with a Python
 // float `q` (interpolation in float32), windows as in [`rw_rolling_median_f32`]. `m` is an
 // `rw_quantile_method` value. `outs` holds `nq` pointers, each to `ceil(n / step)` windows
-// of `npix` floats.
+// of `npix` floats (overlapping no frame and no other output).
 rw_status rw_rolling_quantile_f32(const float *const *frames,
                                   size_t n,
                                   size_t npix,
@@ -202,7 +203,8 @@ rw_status rw_rolling_quantile_f32(const float *const *frames,
 
 // Median of each group of float32 frames: `labels[k]` (in `0..ngroups`) is frame `k`'s
 // group, and `out` holds `ngroups` results of `npix` floats (`np.nanmedian` per group when
-// `nan_omit` != 0). Every group needs at least one and at most `RW_MAX_FRAMES` frames.
+// `nan_omit` != 0), overlapping no frame. Every group needs at least one and at most
+// `RW_MAX_FRAMES` frames.
 rw_status rw_group_median_f32(const float *const *frames,
                               size_t n,
                               size_t npix,

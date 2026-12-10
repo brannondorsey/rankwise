@@ -2,7 +2,9 @@
 //!
 //! Every function takes `n` frame pointers of `npix` contiguous values each (one per frame,
 //! no copies), writes into caller-owned outputs and returns an [`rw_status`]. Inputs are
-//! validated before any kernel runs; no Rust panic ever crosses the boundary.
+//! validated before any kernel runs; no Rust panic ever crosses the boundary. Outputs (and
+//! rejection-map frames) must not overlap the frames or each other: such calls return
+//! `RW_ERR_PARAM`, since threads read frames while others write.
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
@@ -23,7 +25,7 @@ pub enum rw_status {
     RW_ERR_DEPTH = 1,
     /// Sizes disagree.
     RW_ERR_SHAPE = 2,
-    /// A parameter is out of range.
+    /// A parameter is out of range, or an output overlaps a frame or another output.
     RW_ERR_PARAM = 3,
     /// Unsupported dtype for this operation.
     RW_ERR_DTYPE = 4,
@@ -178,10 +180,34 @@ unsafe fn run(
         }
         _ => None,
     };
+    let mask_frames = mref.map_or(&[][..], |m| m.frames);
+    let regions = outs.iter().filter(|(p, _)| !p.is_null()).map(|&(p, d)| span(p, npix * d.size()));
+    if !disjoint(fr, npix * dtype.size(), regions.chain(mask_frames.iter().map(|&p| span(p, npix)))) {
+        return rw_status::RW_ERR_PARAM;
+    }
     match reduce_raw(&stack, op, &raw, mref, o) {
         Ok(()) => rw_status::RW_OK,
         Err(e) => status(e),
     }
+}
+
+/// Bytes `[p, p + bytes)`.
+fn span(p: *const u8, bytes: usize) -> (usize, usize) {
+    (p.addr(), p.addr().wrapping_add(bytes))
+}
+
+/// Whether no write region overlaps a frame (`bytes` each) or another write region. Every
+/// region here is contiguous; threads read frames while others write outputs.
+fn disjoint(frames: &[*const u8], bytes: usize, writes: impl Iterator<Item = (usize, usize)>) -> bool {
+    let reads: Vec<(usize, usize)> = frames.iter().map(|&p| span(p, bytes)).collect();
+    let mut done: Vec<(usize, usize)> = Vec::new();
+    for w in writes {
+        if w.0 < w.1 && reads.iter().chain(&done).any(|r| r.0 < w.1 && w.0 < r.1) {
+            return false;
+        }
+        done.push(w);
+    }
+    true
 }
 
 fn nn<T>(p: *mut T) -> bool {
@@ -240,20 +266,23 @@ pub extern "C" fn rw_set_threads(threads: u32) {
     THREADS.store(threads.max(1) as usize, Ordering::Relaxed);
 }
 
-/// Human-readable description of a status code (static string).
+/// Human-readable description of a status code (static string; "unknown status" for values
+/// that are not an `rw_status`).
 #[no_mangle]
-pub extern "C" fn rw_status_string(s: rw_status) -> *const c_char {
-    (match s {
-        rw_status::RW_OK => c"ok",
-        rw_status::RW_ERR_DEPTH => c"stack depth out of range (1..=512 frames)",
-        rw_status::RW_ERR_SHAPE => c"sizes disagree",
-        rw_status::RW_ERR_PARAM => c"parameter out of range",
-        rw_status::RW_ERR_DTYPE => c"unsupported dtype",
-        rw_status::RW_ERR_ISA => c"requested ISA not available on this CPU",
-        rw_status::RW_ERR_NULL => c"a required pointer is NULL",
-        rw_status::RW_ERR_INTERNAL => c"internal error",
-    })
-    .as_ptr()
+pub extern "C" fn rw_status_string(s: i32) -> *const c_char {
+    // An `i32`, not `rw_status`: C can pass any int, and an out-of-range value in a Rust enum
+    // parameter is undefined behavior.
+    const ALL: [(rw_status, &CStr); 8] = [
+        (rw_status::RW_OK, c"ok"),
+        (rw_status::RW_ERR_DEPTH, c"stack depth out of range (1..=512 frames)"),
+        (rw_status::RW_ERR_SHAPE, c"sizes disagree"),
+        (rw_status::RW_ERR_PARAM, c"parameter out of range"),
+        (rw_status::RW_ERR_DTYPE, c"unsupported dtype"),
+        (rw_status::RW_ERR_ISA, c"requested ISA not available on this CPU"),
+        (rw_status::RW_ERR_NULL, c"a required pointer is NULL"),
+        (rw_status::RW_ERR_INTERNAL, c"internal error"),
+    ];
+    ALL.iter().find(|(v, _)| *v as i32 == s).map_or(c"unknown status", |&(_, m)| m).as_ptr()
 }
 
 // ------------------------------------------------------------------ clip constructors
@@ -513,6 +542,13 @@ unsafe fn rolling_f32(
     }
     let base = if center != 0 { Rolling::centered(window, n) } else { Rolling::trailing(window, n) };
     let roll = base.min_count(min_count).step(step);
+    // every window of every output, one after another
+    let Some(bytes) = roll.count.checked_mul(npix).and_then(|x| x.checked_mul(4)) else {
+        return rw_status::RW_ERR_SHAPE;
+    };
+    if !disjoint(fr, npix * 4, outs.iter().map(|&p| span(p as *const u8, bytes))) {
+        return rw_status::RW_ERR_PARAM;
+    }
     let shape = [npix];
     let strides = [4isize];
     let stack = RawStack { dtype: DType::F32, frames: fr, shape: &shape, strides: &strides };
@@ -530,8 +566,8 @@ unsafe fn rolling_f32(
 /// the `window` frames ending at frame `t` (centered on it when `center` != 0); frames past
 /// either end and NaN are skipped, and windows with fewer than `min_count` valid values give
 /// NaN. With `step` > 1 only every `step`-th output is computed. `out` holds
-/// `ceil(n / step)` windows of `npix` floats, one after another. `n` may exceed
-/// `RW_MAX_FRAMES`; `window` may not.
+/// `ceil(n / step)` windows of `npix` floats, one after another, and must not overlap a
+/// frame. `n` may exceed `RW_MAX_FRAMES`; `window` may not.
 #[no_mangle]
 pub unsafe extern "C" fn rw_rolling_median_f32(
     frames: *const *const f32,
@@ -549,7 +585,7 @@ pub unsafe extern "C" fn rw_rolling_median_f32(
 /// Moving-window quantiles of float32 frames, `np.nanquantile` of each window with a Python
 /// float `q` (interpolation in float32), windows as in [`rw_rolling_median_f32`]. `m` is an
 /// `rw_quantile_method` value. `outs` holds `nq` pointers, each to `ceil(n / step)` windows
-/// of `npix` floats.
+/// of `npix` floats (overlapping no frame and no other output).
 #[no_mangle]
 pub unsafe extern "C" fn rw_rolling_quantile_f32(
     frames: *const *const f32,
@@ -583,7 +619,8 @@ pub unsafe extern "C" fn rw_rolling_quantile_f32(
 
 /// Median of each group of float32 frames: `labels[k]` (in `0..ngroups`) is frame `k`'s
 /// group, and `out` holds `ngroups` results of `npix` floats (`np.nanmedian` per group when
-/// `nan_omit` != 0). Every group needs at least one and at most `RW_MAX_FRAMES` frames.
+/// `nan_omit` != 0), overlapping no frame. Every group needs at least one and at most
+/// `RW_MAX_FRAMES` frames.
 #[no_mangle]
 pub unsafe extern "C" fn rw_group_median_f32(
     frames: *const *const f32,
@@ -616,6 +653,12 @@ pub unsafe extern "C" fn rw_group_median_f32(
         }
         if groups.iter().any(|g| g.is_empty() || g.len() > RW_MAX_FRAMES) {
             return rw_status::RW_ERR_DEPTH;
+        }
+        let Some(bytes) = ngroups.checked_mul(npix).and_then(|x| x.checked_mul(4)) else {
+            return rw_status::RW_ERR_SHAPE;
+        };
+        if !disjoint(fr, npix * 4, [span(out as *const u8, bytes)].into_iter()) {
+            return rw_status::RW_ERR_PARAM;
         }
         let shape = [npix];
         let strides = [4isize];
@@ -770,32 +813,12 @@ pub unsafe extern "C" fn rw_clip_mean_f32(
     out: *mut f32,
     rejected: *mut u16,
 ) -> rw_status {
-    if rejected.is_null() {
-        return rw_clip_combine_f32(
-            frames,
-            n,
-            npix,
-            clip,
-            core::ptr::null(),
-            out,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null(),
-        );
-    }
-    let mut hi = vec![0u16; npix];
-    let s = rw_clip_combine_f32(
-        frames,
-        n,
-        npix,
-        clip,
-        core::ptr::null(),
-        out,
-        rejected,
-        hi.as_mut_ptr(),
-        core::ptr::null(),
-    );
-    if s == rw_status::RW_OK {
+    // Low rejections go straight to `rejected`, high ones to a buffer added in afterwards.
+    let mut hi = if rejected.is_null() { vec![] } else { vec![0u16; npix] };
+    let high = if rejected.is_null() { core::ptr::null_mut() } else { hi.as_mut_ptr() };
+    let null = core::ptr::null();
+    let s = rw_clip_combine_f32(frames, n, npix, clip, null, out, rejected, high, null as _);
+    if s == rw_status::RW_OK && !rejected.is_null() {
         let r = std::slice::from_raw_parts_mut(rejected, npix);
         for (a, b) in r.iter_mut().zip(hi.iter()) {
             *a += *b;
@@ -846,19 +869,6 @@ pub unsafe extern "C" fn rw_clip_combine_f32(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn clip_mean_roundtrip() {
-        let frames: Vec<Vec<f32>> = (0..9).map(|k| vec![if k == 4 { 1000.0 } else { k as f32 }; 33]).collect();
-        let ptrs: Vec<*const f32> = frames.iter().map(|f| f.as_ptr()).collect();
-        let mut out = vec![0f32; 33];
-        let mut rej = vec![0u16; 33];
-        let c = rw_clip_sigma(3.0, 3.0, 5);
-        let s = unsafe { rw_clip_mean_f32(ptrs.as_ptr(), 9, 33, &c, out.as_mut_ptr(), rej.as_mut_ptr()) };
-        assert_eq!(s, rw_status::RW_OK);
-        assert_eq!(rej[0], 1);
-        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 0, 33, out.as_mut_ptr()) };
-        assert_eq!(s, rw_status::RW_ERR_DEPTH);
-    }
 
     #[test]
     fn rolling_and_groups() {
@@ -904,6 +914,51 @@ mod tests {
         assert_eq!(s, rw_status::RW_ERR_DEPTH);
     }
 
+    /// Windows or groups whose output reaches into a frame are refused, frames untouched.
+    #[test]
+    fn rolling_and_groups_refuse_overlap() {
+        let mut buf = vec![1f32; 6 * 3 + 12];
+        let base = buf.as_mut_ptr();
+        // frames at 0, 3, ..., 15; the output's last window would reach frame 5
+        let ptrs: Vec<*const f32> = (0..6).map(|k| unsafe { base.add(k * 3) } as *const f32).collect();
+        let out = unsafe { base.add(18 - 3) };
+        let s = unsafe { rw_rolling_median_f32(ptrs.as_ptr(), 6, 3, 3, 0, 1, 1, out) };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        let labels = [0u32, 1, 0, 1, 0, 1];
+        let s = unsafe { rw_group_median_f32(ptrs.as_ptr(), 6, 3, labels.as_ptr(), 2, 0, out) };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        assert!(buf.iter().all(|&x| x == 1.0));
+    }
+
+    /// An output inside a frame (or another output) is refused before anything is written.
+    #[test]
+    fn overlapping_outputs_are_param_errors() {
+        let mut store: Vec<f32> = (0..5 * 64).map(|i| i as f32).collect();
+        let base = store.as_mut_ptr();
+        let ptrs: Vec<*const f32> = (0..5).map(|k| base.wrapping_add(k * 64) as *const f32).collect();
+        let before = store.clone();
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 5, 64, base.wrapping_add(64 + 16)) };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        assert_eq!(store, before);
+        let mut out = vec![0f32; 64];
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 5, 64, out.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(out[0], 128.0);
+    }
+    #[test]
+    fn clip_mean_roundtrip() {
+        let frames: Vec<Vec<f32>> = (0..9).map(|k| vec![if k == 4 { 1000.0 } else { k as f32 }; 33]).collect();
+        let ptrs: Vec<*const f32> = frames.iter().map(|f| f.as_ptr()).collect();
+        let mut out = vec![0f32; 33];
+        let mut rej = vec![0u16; 33];
+        let c = rw_clip_sigma(3.0, 3.0, 5);
+        let s = unsafe { rw_clip_mean_f32(ptrs.as_ptr(), 9, 33, &c, out.as_mut_ptr(), rej.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(rej[0], 1);
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), 0, 33, out.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_ERR_DEPTH);
+    }
+
     /// Values C can put in the enum-valued fields and parameters are checked, not trusted
     /// (an out-of-range `rw_clip.method` used to crash).
     #[test]
@@ -944,6 +999,18 @@ mod tests {
         };
         assert_eq!(s, rw_status::RW_OK);
         assert_eq!(out[0], 2.0);
+    }
+
+    /// Any int is a valid argument (C enums are ints); unknown codes get one fixed message.
+    #[test]
+    fn status_string_takes_any_int() {
+        let unknown = rw_status_string(42);
+        assert!(!unknown.is_null());
+        assert_eq!(rw_status_string(-1), unknown);
+        assert_eq!(rw_status_string(8), unknown);
+        for s in 0..8 {
+            assert_ne!(rw_status_string(s), unknown);
+        }
     }
 
     /// Median sigma clipping averages the replaced stack; weights are refused, not misapplied.

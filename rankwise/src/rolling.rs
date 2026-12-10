@@ -13,11 +13,18 @@
 //! Pixels are processed in tiles. For each frame that enters, the tile's run of pixels is
 //! copied into a small ring (one contiguous run per frame, so the frame axis streams
 //! sequentially whatever the input layout), and every block of the tile advances its window.
+//!
+//! Like the static engine, this is safe code: frames are read only through
+//! [`InRows::stage_frames`](crate::rows::InRows::stage_frames) and outputs written only through
+//! each window's [`OutRow`] views ([`RowIo::window`]).
 
+use crate::arch::{Arch, SortVec};
 use crate::engine::{
-    epilogue, fill_value, lanes_f64, lanes_usize, miss_mask, norm, put, stage_frames, Blk, Job, Kern, OutRow, MAXL,
+    at, epilogue, fill_value, lane_bits, lanes_f64, lanes_usize, lowest, miss_mask, norm, tile_budget, Blk, Job, Kern,
+    Missing, Scratch, Unit, MAXL,
 };
-use crate::simd::{Element, Mask, Vector};
+use crate::rows::{OutRow, RowIo};
+use crate::simd::{lanes_mut, Element, Mask, Vector};
 
 /// Moving windows along the frame axis (xarray / pandas `rolling` semantics).
 ///
@@ -74,94 +81,75 @@ impl Rolling {
     }
 }
 
-/// Copy frame `f`'s pixels `t0..t0 + cnt` into its ring slot.
-#[inline(always)]
-unsafe fn stage_one<S: Vector>(
-    job: &Job,
-    src: &[*const u8],
-    f: usize,
-    t0: usize,
-    cnt: usize,
-    ring: *mut S::E,
-    ts: usize,
-) {
-    let slot = f % (job.n + 1);
-    let dst = core::slice::from_raw_parts_mut(ring.add(slot * ts), ts);
-    stage_frames::<S>(job, &src[f..f + 1], job.space.in_ps, t0, cnt, dst, ts);
+/// A planned moving-window job: [`Job::n`] is the window; this is the rest.
+#[derive(Clone, Debug)]
+pub(crate) struct Windows {
+    pub roll: Rolling,
+    /// Frames of the stack (the windows read the frames outside it as missing).
+    pub frames: usize,
+    /// Byte step between consecutive windows of each output.
+    pub out_ts: Vec<isize>,
 }
 
 /// Process one unit of work (one row, pixels `p0..p1`) for every output window.
-#[inline(always)]
-pub(crate) unsafe fn run_unit<A: crate::arch::Arch, S: crate::arch::SortVec>(job: &Job, u: crate::engine::Unit) {
-    let roll = job.rolling.as_ref().unwrap();
+// On WebAssembly a call boundary loses nothing (see engine.rs).
+#[cfg_attr(not(target_family = "wasm"), inline(always))]
+#[cfg_attr(target_family = "wasm", inline(never))]
+pub(crate) fn run_unit<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, io: RowIo<'_>, u: Unit, t: S::Token) {
+    let wp = job.windows.as_ref().expect("a moving-window job");
+    let roll = &wp.roll;
     let w = job.n;
-    let nf = job.frames.len() as isize;
+    let nf = wp.frames as isize;
     let l = S::L;
     let esz = core::mem::size_of::<S::E>();
-    let mut out_off = vec![0isize; job.outs.len()];
-    let (in_off, _) = job.space.row_offsets(u.row, &mut out_off);
-    let src: Vec<*const u8> = job.frames.iter().map(|&f| (f as isize + in_off) as *const u8).collect();
-    let base_outs: Vec<OutRow> = job
-        .outs
-        .iter()
-        .enumerate()
-        .map(|(j, &(ptr, dt))| OutRow {
-            ptr: if ptr == 0 { core::ptr::null_mut() } else { (ptr as isize + out_off[j]) as *mut u8 },
-            dtype: dt,
-            ps: job.space.out_ps[j],
-        })
-        .collect();
-    let mut outs = base_outs.clone();
+    // A window holds `net_len(w)` vectors so the network runs without bounds checks; only the
+    // first `w` are data.
+    let np = crate::net::net_len(w);
 
     // Tile: the windows (w vectors per block) and the ring (w + 1 frames) in about the
     // staging budget.
     let npx = u.p1 - u.p0;
-    let budget = crate::engine::tile_budget();
-    let tile_px = ((budget / ((2 * w + 1) * esz)).max(l) / l * l).min(npx.div_ceil(l) * l).max(l);
+    let tile_px = ((tile_budget() / ((2 * w + 1) * esz)).max(l) / l * l).min(npx.div_ceil(l) * l).max(l);
     let nb_max = tile_px / l;
     let ts = tile_px;
-    let mut ring: Vec<S> = vec![S::splat(S::E::ZERO); (w + 1) * ts / l];
-    let ring_e = ring.as_mut_ptr() as *mut S::E;
-    let mut win: Vec<S> = vec![S::splat(S::E::MAX); nb_max * w];
-    let mut cnt_v: Vec<S> = vec![S::splat(S::E::ZERO); nb_max];
+    let zero = S::splat(t, S::E::ZERO);
+    let big = S::splat(t, S::E::MAX);
+    // Frame f's run of the tile is ring slot f % (w + 1): `nb_max` vectors.
+    let mut ring: Vec<S> = vec![zero; (w + 1) * nb_max];
+    let mut win: Vec<S> = vec![big; nb_max * np];
+    let mut cnt_v: Vec<S> = vec![zero; nb_max];
     // Values that count toward min_count: the non-NaN ones, as xarray counts them. Only
     // rejection (which also treats ±inf as missing) needs a count of its own.
-    let nonfinite = job.missing == crate::engine::Missing::NonFinite;
-    let mut gcnt_v: Vec<S> = vec![S::splat(S::E::ZERO); if nonfinite { nb_max } else { 0 }];
-    let mut scratch_v: Vec<u8> = vec![0u8; 3 * w * 64 + 64];
-    let scratch = {
-        let p = scratch_v.as_mut_ptr();
-        p.add(p.align_offset(64))
-    };
+    let nonfinite = job.missing == Missing::NonFinite;
+    let mut gcnt_v: Vec<S> = vec![zero; if nonfinite { nb_max } else { 0 }];
+    let mut scratch = Scratch::<A>::new();
+    let mut outs: Vec<OutRow> = Vec::with_capacity(io.outs.len());
     let scale_off: Option<(Vec<S::E>, Vec<S::E>)> = job
         .norm
         .as_ref()
         .map(|(s, o)| (s.iter().map(|&x| S::E::from_f64(x)).collect(), o.iter().map(|&x| S::E::from_f64(x)).collect()));
-    let big = S::splat(S::E::MAX);
-    let one = S::splat(S::E::from_usize(1));
-    let zero = S::splat(S::E::ZERO);
-    let wv = S::splat(S::E::from_usize(w));
-    let mcv = S::splat(S::E::from_usize(roll.min_count));
+    let one = S::splat(t, S::E::from_usize(1));
+    let wv = S::splat(t, S::E::from_usize(w));
+    let mcv = S::splat(t, S::E::from_usize(roll.min_count));
     let minmax = matches!(job.kern, Kern::MinMax { .. });
     // Re-sorting a window costs about 3 operations per comparator; moving it by one frame
     // about 6 per rank.
     let resort = roll.step * 6 * w > 3 * job.net_full.comparators() + 2 * w;
-    // NaN in float outputs; nodata (or 0) in integer ones
-    let fill = fill_value(job);
     // outputs that carry values (a clip's reject counts stay as computed)
-    let value_outs = if matches!(job.kern, Kern::Clip(_)) { 1 } else { job.outs.len() };
+    let value_outs = if matches!(job.kern, Kern::Clip(_)) { 1 } else { io.outs.len() };
 
     // Frame f's value for block b of the tile, missing values as +inf, and its validity.
+    // (Macros, not closures, so they inline with the caller's target features.)
     macro_rules! value {
         ($f:expr, $b:expr) => {{
             let f: isize = $f;
             if f < 0 || f >= nf {
-                (big, S::mask_none(), S::mask_none())
+                (big, S::mask_none(t), S::mask_none(t))
             } else {
                 let f = f as usize;
-                let mut x = S::load(ring_e.add((f % (w + 1)) * ts + $b * l));
+                let mut x = ring[(f % (w + 1)) * nb_max + $b];
                 if let Some((s, o)) = &scale_off {
-                    x = norm::<S>(x, *s.get_unchecked(f), *o.get_unchecked(f));
+                    x = norm::<S>(x, s[f], o[f]);
                 }
                 let mm = miss_mask(x, job.missing);
                 let counted = if nonfinite { x.nan_mask().not() } else { mm.not() };
@@ -182,32 +170,44 @@ pub(crate) unsafe fn run_unit<A: crate::arch::Arch, S: crate::arch::SortVec>(job
             ($f:expr) => {{
                 let f: isize = $f;
                 if f >= staged && f < nf {
-                    stage_one::<S>(job, &src, f as usize, t0, cnt, ring_e, ts);
+                    let fu = f as usize;
+                    let slot = fu % (w + 1);
+                    let dst = lanes_mut(&mut ring[slot * nb_max..(slot + 1) * nb_max]);
+                    io.frames.stage_frames(fu..fu + 1, t0, cnt, dst, ts);
+                    if let Some(v) = job.stage_nodata {
+                        // uint16 `nodata` widened to float (normalization): NaN before scaling
+                        let (nd, nan) = (S::E::from_f64(v as f64), S::E::from_f64(f64::NAN));
+                        for x in &mut dst[..cnt] {
+                            if *x == nd {
+                                *x = nan;
+                            }
+                        }
+                    }
                     staged = f + 1;
                 }
             }};
         }
         let mut lo = roll.start; // first frame of the current window
-        for t in 0..roll.count {
-            let first = roll.start + (t * roll.step) as isize;
-            if t == 0 || resort {
+        for tw in 0..roll.count {
+            let first = roll.start + (tw * roll.step) as isize;
+            if tw == 0 || resort {
                 // sort the window from scratch
                 for f in first..first + w as isize {
                     need!(f);
                 }
                 for b in 0..nb {
-                    let wb = win.as_mut_ptr().add(b * w);
+                    let wb = &mut win[b * np..(b + 1) * np];
                     let (mut m, mut g) = (zero, zero);
-                    for k in 0..w {
-                        let (x, ok, counted) = value!(first + k as isize, b);
-                        *wb.add(k) = x;
+                    for (k, x) in wb[..w].iter_mut().enumerate() {
+                        let (v, ok, counted) = value!(first + k as isize, b);
+                        *x = v;
                         m = S::select(ok, m.add(one), m);
                         g = S::select(counted, g.add(one), g);
                     }
-                    S::apply_net(wb, &job.net_full);
-                    *cnt_v.as_mut_ptr().add(b) = m;
+                    S::apply_net(t, wb, &job.net_full);
+                    cnt_v[b] = m;
                     if nonfinite {
-                        *gcnt_v.as_mut_ptr().add(b) = g;
+                        gcnt_v[b] = g;
                     }
                 }
             } else {
@@ -219,66 +219,55 @@ pub(crate) unsafe fn run_unit<A: crate::arch::Arch, S: crate::arch::SortVec>(job
                     for b in 0..nb {
                         let (xi, oki, gi) = value!(fin, b);
                         let (xo, oko, go) = value!(fout, b);
-                        let wb = win.as_mut_ptr().add(b * w);
+                        let wb = &mut win[b * np..][..w];
                         // e[j] = min(max(d[j-1], xi), d[j]) with d the window without xo:
                         // d[j] = s[j] if s[j] < xo else s[j + 1]
-                        let mut prev_d = S::splat(lowest::<S::E>());
-                        let mut s_j = *wb;
+                        let mut prev_d = S::splat(t, lowest::<S::E>());
+                        let mut s_j = wb[0];
                         for j in 0..w {
-                            let s_next = if j + 1 < w { *wb.add(j + 1) } else { big };
+                            let s_next = if j + 1 < w { wb[j + 1] } else { big };
                             let d_j = S::select(s_j.lt(xo), s_j, s_next);
-                            *wb.add(j) = prev_d.max(xi).min(d_j);
+                            wb[j] = prev_d.max(xi).min(d_j);
                             prev_d = d_j;
                             s_j = s_next;
                         }
-                        let c = cnt_v.as_mut_ptr().add(b);
-                        let mut m = *c;
-                        m = S::select(oki, m.add(one), m);
-                        m = S::select(oko, m.sub(one), m);
-                        *c = m;
+                        let m = cnt_v[b];
+                        let m = S::select(oki, m.add(one), m);
+                        cnt_v[b] = S::select(oko, m.sub(one), m);
                         if nonfinite {
-                            let c = gcnt_v.as_mut_ptr().add(b);
-                            let mut g = *c;
-                            g = S::select(gi, g.add(one), g);
-                            g = S::select(go, g.sub(one), g);
-                            *c = g;
+                            let g = gcnt_v[b];
+                            let g = S::select(gi, g.add(one), g);
+                            gcnt_v[b] = S::select(go, g.sub(one), g);
                         }
                     }
                 }
             }
             lo = first;
-            for (j, o) in outs.iter_mut().enumerate() {
-                if !o.ptr.is_null() {
-                    o.ptr = base_outs[j].ptr.offset(t as isize * job.rolling_tstrides[j]);
-                }
-            }
+            io.window(tw, &mut outs);
             for b in 0..nb {
                 let lanes = (cnt - b * l).min(l);
                 let p = t0 + b * l;
-                let wb = win.as_mut_ptr().add(b * w);
-                let m = *cnt_v.as_ptr().add(b);
+                let m = cnt_v[b];
                 let blk = Blk {
-                    buf: wb,
-                    raw: core::ptr::null(),
+                    buf: &win[b * np..][..w],
+                    raw: &[],
                     m,
                     any_missing: m.lt(wv).any(),
                     lanes,
                     p,
                     outs: &outs,
                     mask: &[],
-                    mask_ps: 0,
-                    scratch,
                 };
                 if minmax {
                     window_minmax::<S>(job, &blk);
                 } else {
-                    epilogue::<A, S>(job, &blk);
+                    epilogue::<A, S>(job, &blk, &mut scratch);
                 }
-                let g = if nonfinite { *gcnt_v.as_ptr().add(b) } else { m };
-                let gated = g.lt(mcv).bits() & if lanes >= 64 { u64::MAX } else { (1u64 << lanes) - 1 };
+                let g = if nonfinite { gcnt_v[b] } else { m };
+                let gated = g.lt(mcv).bits() & lane_bits(lanes);
                 if gated != 0 {
                     for o in outs.iter().take(value_outs) {
-                        let v = if o.dtype.is_float() { f64::NAN } else { fill };
+                        let v = if o.dtype().is_float() { f64::NAN } else { fill_value(job, o.dtype()) };
                         put_lanes(o, p, v, gated, lanes);
                     }
                 }
@@ -290,40 +279,28 @@ pub(crate) unsafe fn run_unit<A: crate::arch::Arch, S: crate::arch::SortVec>(job
 
 /// Write `v` to the lanes of `bits` at pixel `p`.
 #[inline(always)]
-unsafe fn put_lanes(o: &OutRow, p: usize, v: f64, bits: u64, lanes: usize) {
-    if o.ptr.is_null() {
-        return;
-    }
+fn put_lanes(o: &OutRow, p: usize, v: f64, bits: u64, lanes: usize) {
     let cur = [v; MAXL];
     for i in 0..lanes {
         if (bits >> i) & 1 == 1 {
-            put(o, p + i, &cur, 1);
+            o.put(p + i, &cur, 1);
         }
-    }
-}
-
-#[inline(always)]
-fn lowest<E: Element>() -> E {
-    if core::any::TypeId::of::<E>() == core::any::TypeId::of::<f32>()
-        || core::any::TypeId::of::<E>() == core::any::TypeId::of::<f64>()
-    {
-        E::from_f64(f64::NEG_INFINITY)
-    } else {
-        E::ZERO
     }
 }
 
 /// min / max / range of a sorted window's valid values.
 #[inline(always)]
-unsafe fn window_minmax<S: Vector>(job: &Job, blk: &Blk<S>) {
+fn window_minmax<S: Vector>(job: &Job, blk: &Blk<S>) {
     let Kern::MinMax { which, .. } = job.kern else { unreachable!() };
     let ms = lanes_usize(blk.m);
     let mut hi = [S::E::ZERO; MAXL];
-    for i in 0..S::L {
-        hi[i] = if ms[i] > 0 { crate::engine::at(blk.buf, ms[i] - 1, i) } else { S::E::ZERO };
+    for (i, h) in hi.iter_mut().enumerate().take(S::L) {
+        if ms[i] > 0 {
+            *h = at(blk.buf, ms[i] - 1, i);
+        }
     }
-    let lo = *blk.buf;
-    let hi = S::load(hi.as_ptr());
+    let lo = blk.buf[0];
+    let hi = S::load(lo.token(), &hi);
     let r = match which {
         0 => lo,
         1 => hi,
@@ -331,11 +308,12 @@ unsafe fn window_minmax<S: Vector>(job: &Job, blk: &Blk<S>) {
     };
     let mut vals = [0f64; MAXL];
     lanes_f64(r, &mut vals);
-    let f = if blk.outs[0].dtype.is_float() { f64::NAN } else { fill_value(job) };
-    for i in 0..blk.lanes {
-        if ms[i] == 0 {
-            vals[i] = f;
+    let o = &blk.outs[0];
+    let f = if o.dtype().is_float() { f64::NAN } else { fill_value(job, o.dtype()) };
+    for (v, &m) in vals.iter_mut().zip(&ms).take(blk.lanes) {
+        if m == 0 {
+            *v = f;
         }
     }
-    put(&blk.outs[0], blk.p, &vals, blk.lanes);
+    o.put(blk.p, &vals, blk.lanes);
 }

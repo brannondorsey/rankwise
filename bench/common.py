@@ -119,3 +119,27 @@ def ensemble(n=31, h=721, w=1440, seed=7, nan_frac=0.0):
     if nan_frac:
         st[rng.random(st.shape) < nan_frac] = np.nan
     return st
+
+
+def numpy_sigma_clip_mean(st, sigma=3.0, maxiters=5, block_bytes=64 << 20):
+    """Sigma-clipped mean along axis 0 in plain NumPy: astropy's sigma_clip loop (median
+    centre, std spread, clipped values set to NaN until nothing changes) on np.nanmedian and
+    np.nanstd, over blocks of rows so deep stacks fit in memory. Returns (mean, kept counts)."""
+    sigma = np.float64(sigma)  # astropy stores sigma as float64, so its bounds are float64
+    n, h = st.shape[:2]
+    mean = np.empty(st.shape[1:], np.float32)
+    kept = np.empty(st.shape[1:], np.int64)
+    step = max(1, block_bytes // (st[:, :1].nbytes))
+    for y in range(0, h, step):
+        d = st[:, y:y + step].copy()
+        for _ in range(maxiters):
+            cen = np.nanmedian(d, axis=0)
+            std = np.nanstd(d, axis=0)
+            with np.errstate(invalid="ignore"):
+                new = (d < cen - std * sigma) | (d > cen + std * sigma)
+            if not new.any():
+                break
+            d[new] = np.nan
+        mean[y:y + step] = np.nanmean(d, axis=0)
+        kept[y:y + step] = np.count_nonzero(~np.isnan(d), axis=0)
+    return mean, kept
