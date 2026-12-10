@@ -46,6 +46,7 @@ pub mod quantile;
 mod rows;
 pub mod simd;
 mod spec;
+mod wquant;
 
 #[cfg(feature = "ndarray")]
 mod nd;
@@ -53,7 +54,7 @@ mod nd;
 pub use error::{Error, Result};
 pub use frames::*;
 pub use layout::{c_strides, RawMask, RawOut, RawStack};
-pub use plan::{describe, natural_dtype, network_size, reduce_raw, Normalize, Options, Staging};
+pub use plan::{describe, natural_dtype, network_size, reduce_raw, reduce_raw_weighted, Normalize, Options, Staging};
 pub use simd::{isa_override, resolve_isa, set_isa_override, Isa};
 pub use spec::*;
 

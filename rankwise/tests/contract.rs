@@ -244,3 +244,23 @@ fn random_layouts_against_brute_force() {
     }
     assert!(legal > 1000 && illegal > 1000, "legal {legal}, illegal {illegal}");
 }
+
+/// A weight map is read like the input: an output inside it is refused.
+#[test]
+#[should_panic(expected = "output 0 overlaps weight-map frame 1")]
+fn output_inside_a_weight_map() {
+    let mut s = store();
+    let base = s.as_mut_ptr();
+    // frame k at element k * NPIX, its weights 8 elements later, 4 pixels each
+    let frames: Vec<*const u8> = (0..N).map(|k| base.wrapping_add(k * NPIX) as *const u8).collect();
+    let wframes: Vec<*const u8> = (0..N).map(|k| base.wrapping_add(k * NPIX + 8) as *const u8).collect();
+    let (shape, strides) = ([4], [4isize]);
+    let stack = RawStack { dtype: DType::F32, frames: &frames, shape: &shape, strides: &strides };
+    let wstack = RawStack { dtype: DType::F32, frames: &wframes, shape: &shape, strides: &strides };
+    // one element into weight frame 1, past it into the free gap
+    let raws = [RawOut { ptr: base.wrapping_add(NPIX + 9) as *mut u8, dtype: DType::F32, strides: &strides }];
+    let op = Op::WeightedQuantile(WeightedQuantileSpec::new(vec![0.5]));
+    let opts = Options { isa: Some(Isa::Scalar), ..Default::default() };
+    // SAFETY: every layout is inside `store`; the overlap panics in the debug check first.
+    unsafe { reduce_raw_weighted(&stack, &wstack, &op, &raws, &opts) }.unwrap();
+}

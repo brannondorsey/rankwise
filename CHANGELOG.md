@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+* **Weighted quantiles.** `weights=` on `quantile`, `nanquantile`, `percentile` and
+  `nanpercentile` (`method="inverted_cdf"`, as NumPy), with one weight per frame or one per
+  value, and `weighted_median`; bit-identical to NumPy 2.5.3 (dtype, `q` forms, NaN, zero
+  weights, its errors), 40–70× faster. Frame indices ride through the network as a payload, so
+  ties sort stably on every ISA. Rust: `Op::WeightedQuantile`, `reduce_raw_weighted`,
+  `weighted_quantile_frames`; C: `rw_weighted_quantile_f32`. Safe code like the rest of the
+  kernels: the block, its index payload and the cumulative weights are slices, a weight map
+  comes from the staging tile, and Miri runs the weighted paths.
+
 ## 0.2.0 (2026-12-09)
 
 ### Performance (since the first 0.1.0 draft)

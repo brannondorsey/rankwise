@@ -11,6 +11,7 @@ use crate::rows::RowIo;
 use crate::simd::pair::Pair;
 use crate::simd::{FVector, Isa, Vector};
 use crate::spec::DType;
+use crate::wquant::{Scratch as WScratch, WBlk};
 
 /// A vector type that can run comparator networks.
 pub(crate) trait SortVec: Vector {
@@ -25,6 +26,9 @@ pub(crate) trait SortVec: Vector {
         blk: &Blk<Self>,
         scratch: &mut Scratch<A>,
     );
+    /// Sort one block with frame indices and write its weighted quantiles (`wquant.rs`): its own
+    /// function per vector type, like [`SortVec::clip`].
+    fn wquant<A: Arch<Token = Self::Token>>(t: Self::Token, job: &Job, wb: WBlk<'_, Self>, sc: &mut WScratch<Self>);
 }
 
 impl<V: SortVec> SortVec for Pair<V> {
@@ -33,6 +37,9 @@ impl<V: SortVec> SortVec for Pair<V> {
         net::apply_interp::<Self>(b, plan)
     }
     fn clip<A: Arch<Token = V::Token>>(_: V::Token, _: &Job, _: &ClipPlan, _: &Blk<Self>, _: &mut Scratch<A>) {
+        unreachable!("paired vectors only run inside a clip")
+    }
+    fn wquant<A: Arch<Token = V::Token>>(_: V::Token, _: &Job, _: WBlk<'_, Self>, _: &mut WScratch<Self>) {
         unreachable!("paired vectors only run inside a clip")
     }
 }
@@ -176,6 +183,10 @@ mod scalar_impl {
                 fn clip<A: Arch<Token = ()>>(t: (), job: &Job, plan: &ClipPlan, blk: &Blk<Self>, sc: &mut Scratch<A>) {
                     clip_in::<Self, A>(t, job, plan, blk, sc)
                 }
+                #[inline(never)]
+                fn wquant<A: Arch<Token = ()>>(t: (), job: &Job, wb: WBlk<'_, Self>, sc: &mut WScratch<Self>) {
+                    crate::wquant::block::<Self, A::F64>(t, job, wb, sc)
+                }
             }
         };
     }
@@ -213,7 +224,7 @@ mod x86 {
     }
 
     macro_rules! entries {
-        ($feat:literal, $tok:ty, $arch:ty, $net:ident, $clip:ident, $run:ident, $run_tf:ident, $( $v:ty => $dt:path ),* ) => {
+        ($feat:literal, $tok:ty, $arch:ty, $net:ident, $clip:ident, $wq:ident, $run:ident, $run_tf:ident, $( $v:ty => $dt:path ),* ) => {
             $(
                 impl SortVec for $v {
                     #[inline(always)]
@@ -231,6 +242,11 @@ mod x86 {
                     ) {
                         // SAFETY: the token proves this CPU supports the target features.
                         unsafe { $clip::<$v, A>(t, job, plan, blk, sc) }
+                    }
+                    #[inline(always)]
+                    fn wquant<A: Arch<Token = $tok>>(t: $tok, job: &Job, wb: WBlk<'_, Self>, sc: &mut WScratch<Self>) {
+                        // SAFETY: the token proves this CPU supports the target features.
+                        unsafe { $wq::<$v, A>(t, job, wb, sc) }
                     }
                 }
             )*
@@ -250,6 +266,15 @@ mod x86 {
             {
                 clip_in::<V, A>(t, job, plan, blk, sc)
             }
+            #[target_feature(enable = $feat)]
+            fn $wq<V: SortVec, A: Arch<Token = V::Token>>(
+                t: V::Token,
+                job: &Job,
+                wb: WBlk<'_, V>,
+                sc: &mut WScratch<V>,
+            ) {
+                crate::wquant::block::<V, A::F64>(t, job, wb, sc)
+            }
             pub(crate) fn $run(t: $tok, job: &Job, io: RowIo<'_>, u: Unit) {
                 // SAFETY: the token proves this CPU supports the target features.
                 unsafe { $run_tf(t, job, io, u) }
@@ -263,9 +288,9 @@ mod x86 {
             }
         };
     }
-    entries!("avx2", Avx2, Avx2Arch, net_avx2, clip_avx2, run_avx2, run_avx2_tf,
+    entries!("avx2", Avx2, Avx2Arch, net_avx2, clip_avx2, wquant_avx2, run_avx2, run_avx2_tf,
         F32x8 => DType::F32, F64x4 => DType::F64, U16x16 => DType::U16);
-    entries!("avx512f,avx512bw,avx512dq,avx512vl", Avx512, Avx512Arch, net_avx512, clip_avx512, run_avx512, run_avx512_tf,
+    entries!("avx512f,avx512bw,avx512dq,avx512vl", Avx512, Avx512Arch, net_avx512, clip_avx512, wquant_avx512, run_avx512, run_avx512_tf,
         F32x16 => DType::F32, F64x8 => DType::F64, U16x32 => DType::U16);
 }
 
@@ -296,6 +321,10 @@ mod arm {
                     sc: &mut Scratch<A>,
                 ) {
                     clip_in::<Self, A>(t, job, plan, blk, sc)
+                }
+                #[inline(never)]
+                fn wquant<A: Arch<Token = Neon>>(t: Neon, job: &Job, wb: WBlk<'_, Self>, sc: &mut WScratch<Self>) {
+                    crate::wquant::block::<Self, A::F64>(t, job, wb, sc)
                 }
             }
         };
@@ -333,6 +362,10 @@ mod wasm {
                 #[inline(never)]
                 fn clip<A: Arch<Token = ()>>(t: (), job: &Job, plan: &ClipPlan, blk: &Blk<Self>, sc: &mut Scratch<A>) {
                     clip_in::<Self, A>(t, job, plan, blk, sc)
+                }
+                #[inline(never)]
+                fn wquant<A: Arch<Token = ()>>(t: (), job: &Job, wb: WBlk<'_, Self>, sc: &mut WScratch<Self>) {
+                    crate::wquant::block::<Self, A::F64>(t, job, wb, sc)
                 }
             }
         };

@@ -386,3 +386,79 @@ fn runs_on_the_requested_isa() {
         assert_eq!(resolve_isa(None).unwrap().name(), want);
     }
 }
+
+/// `np.quantile(v, q, method="inverted_cdf", weights=w)` of the pairs `(value, weight)`, sorted
+/// stably by value: the first value whose cumulative weight reaches `q` of the total.
+fn weighted_quantile_at(mut vw: Vec<(f64, f64)>, q: f64) -> f64 {
+    vw.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total: f64 = vw.iter().map(|x| x.1).sum();
+    let mut c = 0.0;
+    for &(v, w) in &vw {
+        c += w;
+        if c / total >= q && c > 0.0 {
+            return v;
+        }
+    }
+    vw.last().unwrap().0
+}
+
+/// Weighted quantiles: one weight per frame, read directly and staged; and a weight map (one
+/// weight per value, staged with the data as float64) stored as a strided float32 array with
+/// its frames in reverse order, read by two threads over three rows.
+#[test]
+fn weighted_quantiles_and_weight_maps() {
+    let (n, npix) = (7usize, 37usize);
+    let w: Vec<f64> = (0..n).map(|k| 1.0 + k as f64).collect();
+    let frames: Vec<Vec<f32>> = (0..n).map(|k| (0..npix).map(|p| value(k, p) as f32).collect()).collect();
+    let views: Vec<&[f32]> = frames.iter().map(|f| f.as_slice()).collect();
+    for staging in [Staging::Never, Staging::Always] {
+        let mut out = vec![0f32; npix];
+        let op = Op::WeightedQuantile(WeightedQuantileSpec::new(vec![0.3]));
+        let o = Options { weights: Some(w.clone()), ..opts(1, staging) };
+        reduce_frames(&views, &op, &mut [Out::F32(&mut out)], None, &o).unwrap();
+        for (p, &x) in out.iter().enumerate() {
+            let vw = (0..n).map(|k| (value(k, p), w[k])).collect();
+            assert_eq!(x as f64, weighted_quantile_at(vw, 0.3), "{staging:?} pixel {p}");
+        }
+    }
+
+    // 3 rows of 37 pixels; the weight map's pixels are every other float32 of its row.
+    let (rows, ws) = (3usize, 2usize);
+    let data: Vec<f32> = (0..n * rows * npix).map(|i| value(i / (rows * npix), i % (rows * npix)) as f32).collect();
+    let wmap: Vec<f32> =
+        (0..n * rows * npix * ws).map(|i| if i % ws == 0 { ((i * 31) % 17) as f32 + 0.5 } else { -1.0 }).collect();
+    let fptrs: Vec<*const u8> = (0..n).map(|k| data.as_ptr().wrapping_add(k * rows * npix) as *const u8).collect();
+    // weight frame k is stored at slot n - 1 - k
+    let wptrs: Vec<*const u8> =
+        (0..n).map(|k| wmap.as_ptr().wrapping_add((n - 1 - k) * rows * npix * ws) as *const u8).collect();
+    let shape = [rows, npix];
+    let st = [(npix * 4) as isize, 4];
+    let wst = [(npix * ws * 4) as isize, (ws * 4) as isize];
+    let stack = RawStack { dtype: DType::F32, frames: &fptrs, shape: &shape, strides: &st };
+    let wstack = RawStack { dtype: DType::F32, frames: &wptrs, shape: &shape, strides: &wst };
+    let mut out = vec![0f32; rows * npix];
+    let raws = [RawOut { ptr: out.as_mut_ptr() as *mut u8, dtype: DType::F32, strides: &st }];
+    let op = Op::WeightedQuantile(WeightedQuantileSpec::new(vec![0.6]));
+    // SAFETY: frames and weight frames lie inside `data` and `wmap`, laid out as described;
+    // `out` is separate.
+    unsafe { reduce_raw_weighted(&stack, &wstack, &op, &raws, &opts(2, Staging::Auto)) }.unwrap();
+    for r in 0..rows {
+        for p in 0..npix {
+            let px = r * npix + p;
+            let vw = (0..n)
+                .map(|k| (data[k * rows * npix + px] as f64, wmap[(n - 1 - k) * rows * npix * ws + px * ws] as f64));
+            assert_eq!(out[px] as f64, weighted_quantile_at(vw.collect(), 0.6), "row {r} pixel {p}");
+        }
+    }
+    // A negative weight is refused before anything is written (the gaps hold -1, unread).
+    let mut neg = wmap.clone();
+    neg[(n - 1) * rows * npix * ws + 5 * ws] = -0.25;
+    let nptrs: Vec<*const u8> =
+        (0..n).map(|k| neg.as_ptr().wrapping_add((n - 1 - k) * rows * npix * ws) as *const u8).collect();
+    let nstack = RawStack { frames: &nptrs, ..wstack };
+    out.fill(7.0);
+    // SAFETY: as above, with `neg` for the weights.
+    let e = unsafe { reduce_raw_weighted(&stack, &nstack, &op, &raws, &opts(1, Staging::Auto)) };
+    assert!(matches!(e, Err(Error::Param(_))));
+    assert!(out.iter().all(|&x| x == 7.0));
+}

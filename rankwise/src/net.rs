@@ -6,7 +6,7 @@
 //! levels from a comparator list over an L1-resident buffer.
 
 use crate::netgen::{self, Comparator};
-use crate::simd::Vector;
+use crate::simd::{Mask, Vector};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -67,6 +67,20 @@ macro_rules! wired {
                 match self {
                     $(Wired::$w(v) => compare_all::<V, _, $p>(
                         b.first_chunk_mut().expect("network buffer shorter than net_len"),
+                        v,
+                        |w| w as usize,
+                    )),*
+                }
+            }
+
+            /// [`Wired::run`] on `(value, index)` pairs: `b` holds the values, `ix` their indices
+            /// (both at least P elements; panics if shorter).
+            #[inline(always)]
+            fn run_pairs<V: Vector>(&self, b: &mut [V], ix: &mut [V]) {
+                match self {
+                    $(Wired::$w(v) => compare_pairs::<V, _, $p>(
+                        b.first_chunk_mut().expect("network buffer shorter than net_len"),
+                        ix.first_chunk_mut().expect("index buffer shorter than net_len"),
                         v,
                         |w| w as usize,
                     )),*
@@ -232,6 +246,34 @@ fn compare_all<V: Vector, W: Copy, const P: usize>(b: &mut [V; P], list: &[(W, W
         b[i] = x.min(y);
         b[j] = x.max(y);
     }
+}
+
+/// [`compare_all`] on `(value, index)` pairs, smaller value first and ties by smaller index, so
+/// any network sorts them stably (equal values keep index order) and every ISA ends with the
+/// same order.
+#[inline(always)]
+fn compare_pairs<V: Vector, W: Copy, const P: usize>(
+    b: &mut [V; P],
+    ix: &mut [V; P],
+    list: &[(W, W)],
+    ix_of: impl Fn(W) -> usize,
+) {
+    for &(i, j) in list {
+        let (i, j) = (ix_of(i), ix_of(j));
+        let (x, y, xi, yi) = (b[i], b[j], ix[i], ix[j]);
+        let swap = y.lt(x).or(y.eq(x).and(yi.lt(xi)));
+        b[i] = V::select(swap, y, x);
+        b[j] = V::select(swap, x, y);
+        ix[i] = V::select(swap, yi, xi);
+        ix[j] = V::select(swap, xi, yi);
+    }
+}
+
+/// Sort `(value, index)` pairs with `net`, a full sorting network over its wires: `b` holds the
+/// values, `ix` the indices, each at least `net_len(wires)` vectors (panics if shorter).
+#[inline(always)]
+pub fn apply_pairs<V: Vector>(b: &mut [V], ix: &mut [V], net: &Comparators) {
+    net.list.run_pairs(b, ix)
 }
 
 /// Run an interpreted (or trivial) plan, such as the bitonic merger, without instantiating
