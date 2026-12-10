@@ -36,7 +36,7 @@ pub enum rw_status {
     RW_ERR_INTERNAL = 7,
 }
 
-/// Deepest stack v0.1 reduces.
+/// Deepest stack one call reduces.
 // A literal so cbindgen can emit it (it cannot evaluate `rankwise::MAX_FRAMES`).
 pub const RW_MAX_FRAMES: usize = 512;
 const _: () = assert!(RW_MAX_FRAMES == rankwise::MAX_FRAMES);

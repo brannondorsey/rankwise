@@ -1,7 +1,7 @@
-// 04 · 1,057 conformance tests light up.
+// 04 · 1,207 conformance tests light up.
 import { $, clamp, easeOut, fmt, loop, reduced, whenNear } from "./util.js";
 
-const TESTS = 1057, COLS = 41, ROWS = 26;
+const TESTS = 1207, COLS = 47, ROWS = 26;
 
 export function initCorrect() {
   const cv = $("#tests"), card = cv.parentElement;

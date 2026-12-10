@@ -179,7 +179,7 @@ against 5.2 s for Bottleneck's float32 `nanmedian` (25×) and 24 s for NumPy
 ## Correctness
 
 "Identical" means the same dtype and the same values under IEEE equality, NaN equal to NaN.
-The conformance suite runs 1,178 tests on every ISA the CPU has, against pinned NumPy
+The conformance suite runs 1,207 tests on every ISA the CPU has, against pinned NumPy
 2.5.3, SciPy 1.18.1 and astropy 8.0.2: every stack depth from 1 to 17 plus 31–33, 63–65,
 127–129, 255, 256, 511 and 512; partial vectors; float32, float64 and uint16; every axis,
 frame lists, memory maps, negative and power-of-two strides; NaN from none to all-NaN slices,
@@ -232,7 +232,7 @@ rw_status st = rw_clip_mean_f32(frames, 40, H * W, &clip, out, /*rejected*/ NULL
 ## JavaScript (Node, Bun, Deno and browsers)
 
 ```js
-import { init } from "@rankwise-js/rankwise";    // rankwise-js/js/node.js until it is on npm
+import { init } from "@rankwise-js/rankwise";    // npm install @rankwise-js/rankwise
 
 const rw = await init();                         // native addon on servers, WebAssembly elsewhere
 rw.backend, rw.isa;                              // "native", "avx512"  ·  "wasm", "simd128"
@@ -282,7 +282,7 @@ rustup target add wasm32-unknown-unknown && node rankwise-js/scripts/build.mjs -
 
 Rust 1.89 or later (AVX-512 intrinsics are stable from 1.89); no nightly features.
 
-## Scope of v0.1
+## Scope
 
 Up to 512 frames per call (stream row strips for more pixels); float32, float64 and uint16
 (uint8 widened). Not yet: rolling windows and grouped reductions, weighted quantiles, stacks

@@ -119,7 +119,7 @@ def _prep(a, axis) -> _Stack:
         else:
             raise TypeError(
                 "rankwise reduces one axis: pass axis=... (NumPy's axis=None flattens, "
-                "which rankwise v0.1 does not do)"
+                "which rankwise does not do)"
             )
     if isinstance(axis, (tuple, list)):
         if len(axis) != 1:

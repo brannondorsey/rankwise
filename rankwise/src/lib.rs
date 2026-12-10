@@ -60,7 +60,7 @@ pub use spec::*;
 #[cfg(feature = "ndarray")]
 pub use nd::{Reduce, Reduction};
 
-/// Deepest stack v0.1 reduces.
+/// Deepest stack one call reduces.
 pub const MAX_FRAMES: usize = 512;
 
 /// Library version.
