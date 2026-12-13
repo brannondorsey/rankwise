@@ -493,8 +493,8 @@ _WEIGHTS_DOC = """
     bit for bit (float64 sums divided by the total, compared in ``q``'s dtype). The result has
     the input's dtype. NumPy orders equal values with an unstable sort; rankwise sums their
     weights in frame order, which can only matter where ``q`` lands within rounding of a
-    cumulative weight inside a run of equal values (and, for tied +0.0 and -0.0, in which
-    zero's sign is returned).
+    cumulative weight at or after a run of equal values (and, for tied +0.0 and -0.0, in
+    which zero's sign is returned).
     """
 
 
