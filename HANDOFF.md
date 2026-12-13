@@ -71,7 +71,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets --features ran
 
 pip install -r conformance/requirements.txt
 maturin build --release -m rankwise-py/Cargo.toml -o dist && pip install --find-links dist rankwise
-python -m pytest conformance -q                           # 1,178 tests, ~1.5 min
+python -m pytest conformance -q                           # 1,418 tests (AVX-512 machine)
 
 pip install -r bench/requirements.txt                     # read its header: two packages need --no-deps
 bash bench/run_all.sh                                     # pins taskset -c 1, then charts + report
@@ -149,7 +149,8 @@ Each has a recommendation; go ahead with it unless Brannon says otherwise.
 
 ## 5. v0.2 backlog (from the scope doc; file as `v0.2` issues)
 
-* Rolling windows and grouped reductions.
+* ~~Rolling windows and grouped reductions.~~ Done: `rolling.rs` (sorted windows, xarray
+  semantics) and `reduce_groups_raw`.
 * Weighted median and quantiles.
 * More than 512 frames (`MAX_FRAMES` in `lib.rs`; the hybrid network and tile sizes assume it).
 * Linear-fit clipping and generalized ESD. These break v0.1's "kept is exactly

@@ -35,16 +35,18 @@ impl<'a> Trusted<'a> {
     ///
     /// # Safety
     /// `job` must be planned from these same `stack`, `outs` and `mask` (its collapsed layout,
-    /// `job.space`, is what the views walk). For `'a`: every frame address in `stack` must be
-    /// valid for reads of every element that layout reaches, initialized, and not written by
-    /// anyone; every non-null output and every rejection-map frame must be valid for writes of
-    /// every element its layout reaches, overlapping no input, no other output or
-    /// rejection-map frame, and not itself (no two positions of its layout share an element),
-    /// and not otherwise accessed (no other `Trusted` of it is in use).
+    /// `job.space`, is what the views walk; a moving-window job's outputs add one more
+    /// dimension, `job.windows`: window `t` of output `j` starts `t * out_ts[j]` bytes after
+    /// window 0). For `'a`: every frame address in `stack` must be valid for reads of every
+    /// element that layout reaches, initialized, and not written by anyone; every non-null
+    /// output and every rejection-map frame must be valid for writes of every element its
+    /// layout reaches, overlapping no input, no other output or rejection-map frame, and not
+    /// itself (no two positions of its layout share an element), and not otherwise accessed
+    /// (no other `Trusted` of it is in use).
     pub unsafe fn new(job: &'a Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) -> Self {
         let mask = mask.map_or(vec![], |m| m.frames.to_vec());
         assert!(
-            stack.frames.len() == job.n
+            stack.frames.len() == job.stack_frames()
                 && outs.len() == job.space.out_ps.len()
                 && (mask.is_empty() || mask.len() == job.n),
             "job planned from other arguments"
@@ -58,7 +60,8 @@ impl<'a> Trusted<'a> {
     /// `npix` pixels, one element apart, no more pixels than any buffer holds. Frames are read
     /// as `job.in_dtype`, which must be `T`'s (`Sample` is sealed to types that are exactly
     /// their dtype's bytes). Rejection-map rows are `bool` rows, written only with 0 or 1.
-    /// Panics if `job` was planned for another layout.
+    /// A moving-window job's outputs hold its windows one after another: window `t` at
+    /// elements `t * npix ..`. Panics if `job` was planned for another layout.
     pub fn borrowed<T: Sample>(
         job: &'a Job,
         frames: &[&'a [T]],
@@ -70,19 +73,31 @@ impl<'a> Trusted<'a> {
             sp.rows() == 1 && sp.npix <= len && (sp.npix <= 1 || ps == size as isize)
         };
         assert!(
-            job.n == frames.len()
+            job.stack_frames() == frames.len()
                 && job.in_dtype == T::DTYPE
                 && size_of::<T>() == job.in_dtype.size()
                 && frames.iter().all(|f| reaches(f.len(), sp.in_ps, job.in_dtype.size()))
                 && outs.len() == sp.out_ps.len(),
             "job planned for other buffers"
         );
+        // windows `npix` elements apart, all inside the buffer (no windows: nothing is written)
+        let fits = |j: usize, len: usize, ps: isize, size: usize| match &job.windows {
+            None => reaches(len, ps, size),
+            Some(w) => {
+                w.roll.count == 0
+                    || (reaches(len, ps, size)
+                        && w.out_ts[j] == (sp.npix * size) as isize
+                        && sp.npix.checked_mul(w.roll.count).is_some_and(|x| x <= len))
+            }
+        };
         let outs = outs
             .iter_mut()
             .zip(&sp.out_ps)
-            .map(|(o, &ps)| {
+            .enumerate()
+            .map(|(j, (o, &ps))| {
                 let (r, len) = o.raw();
-                assert!(len.is_none_or(|l| reaches(l, ps, r.dtype.size())), "job planned for other buffers");
+                let size = r.dtype.size();
+                assert!(len.is_none_or(|l| fits(j, l, ps, size)), "job planned for other buffers");
                 (r.ptr, r.dtype)
             })
             .collect();
@@ -117,7 +132,8 @@ impl<'a> Trusted<'a> {
 }
 
 /// Units of a [`Trusted`] job, each handed out once, on whichever thread asks. Units are
-/// disjoint and each one's views write only its own pixels (outputs overlap nothing:
+/// disjoint and each one's views write only its own pixels, in every window of a moving-window
+/// job (outputs overlap nothing:
 /// [`Trusted::new`]'s contract, or [`Trusted::borrowed`]'s borrows and one-element pixel step),
 /// so threads sharing the queue never write the same element.
 pub(crate) struct Units<'a> {
@@ -204,6 +220,7 @@ fn unit_io<'a>(mem: &Trusted<'a>, u: Unit) -> RowIo<'a> {
                 _job: PhantomData,
             })
             .collect(),
+        windows: job.windows.as_ref().map(|w| (w.roll.count, &w.out_ts[..])),
     }
 }
 
@@ -221,6 +238,23 @@ pub(crate) struct RowIo<'a> {
     pub outs: Vec<OutRow<'a>>,
     /// One per frame (rejection map): `bool` rows (bytes 0 or 1, whatever the map's dtype).
     pub mask: Vec<OutRow<'a>>,
+    /// Moving windows: their count and the byte step between windows of each output.
+    windows: Option<(usize, &'a [isize])>,
+}
+
+impl<'a> RowIo<'a> {
+    /// Views of window `t`'s outputs (`outs` are window 0's) in `dst`. Panics unless the job
+    /// has moving windows and `t` is one of them.
+    pub fn window(&self, t: usize, dst: &mut Vec<OutRow<'a>>) {
+        let (count, ts) = self.windows.expect("not a moving-window job");
+        assert!(t < count && ts.len() == self.outs.len(), "window out of range");
+        dst.clear();
+        dst.extend(self.outs.iter().zip(ts).map(|(o, &s)| OutRow {
+            // the same unit's pixels of window t, which `Trusted` makes valid for writes
+            ptr: if o.ptr.is_null() { o.ptr } else { o.ptr.wrapping_offset((t as isize).wrapping_mul(s)) },
+            ..*o
+        }));
+    }
 }
 
 /// The same row of every input frame: `len` elements of `dtype`, `ps` bytes apart.
@@ -260,14 +294,28 @@ impl<'a> InRows<'a> {
 
     /// Copy pixels `[t0, t0 + cnt)` of every frame into rows of `ts` elements of `tile`,
     /// converted to `D`.
+    #[inline(always)]
+    pub fn stage<D: Element>(&self, t0: usize, cnt: usize, tile: &mut [D], ts: usize) {
+        self.stage_frames(0..self.ptrs.len(), t0, cnt, tile, ts)
+    }
+
+    /// [`InRows::stage`] for frames `ks` only: frame `ks.start + i` into row `i`.
     // Inlined so the copy compiles with the caller's target features (wasm: see engine.rs).
     #[cfg_attr(not(target_family = "wasm"), inline(always))]
     #[cfg_attr(target_family = "wasm", inline(never))]
-    pub fn stage<D: Element>(&self, t0: usize, cnt: usize, tile: &mut [D], ts: usize) {
-        let n = self.ptrs.len();
+    pub fn stage_frames<D: Element>(
+        &self,
+        ks: core::ops::Range<usize>,
+        t0: usize,
+        cnt: usize,
+        tile: &mut [D],
+        ts: usize,
+    ) {
+        let src = &self.ptrs[ks];
+        let n = src.len();
         assert!(t0 <= self.len && cnt <= self.len - t0, "pixels out of range");
         assert!(cnt <= ts && n.checked_mul(ts).is_some_and(|x| x <= tile.len()), "tile too small");
-        let (src, ps) = (&self.ptrs, self.ps);
+        let ps = self.ps;
         macro_rules! go {
             ($t:ty) => {{
                 let fstep = if n > 1 { (src[1].addr() as isize).wrapping_sub(src[0].addr() as isize) } else { 0 };

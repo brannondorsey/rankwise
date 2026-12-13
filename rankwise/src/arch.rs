@@ -7,6 +7,7 @@
 use crate::clip::ClipPlan;
 use crate::engine::{self, scratch, Blk, Job, Scratch, Unit};
 use crate::net::{self, NetPlan};
+use crate::rolling;
 use crate::rows::RowIo;
 use crate::simd::pair::Pair;
 use crate::simd::{FVector, Isa, Vector};
@@ -183,10 +184,21 @@ mod scalar_impl {
     sv!(F64s);
     sv!(U16s);
     pub(crate) fn run(job: &Job, io: RowIo<'_>, u: Unit) {
+        if job.windows.is_some() {
+            return roll(job, io, u);
+        }
         match job.sdt {
             DType::F32 => engine::run_unit::<ScalarArch, F32s>(job, io, u, ()),
             DType::F64 => engine::run_unit::<ScalarArch, F64s>(job, io, u, ()),
             _ => engine::run_unit::<ScalarArch, U16s>(job, io, u, ()),
+        }
+    }
+    #[inline(never)]
+    fn roll(job: &Job, io: RowIo<'_>, u: Unit) {
+        match job.sdt {
+            DType::F32 => rolling::run_unit::<ScalarArch, F32s>(job, io, u, ()),
+            DType::F64 => rolling::run_unit::<ScalarArch, F64s>(job, io, u, ()),
+            _ => rolling::run_unit::<ScalarArch, U16s>(job, io, u, ()),
         }
     }
 }
@@ -213,7 +225,8 @@ mod x86 {
     }
 
     macro_rules! entries {
-        ($feat:literal, $tok:ty, $arch:ty, $net:ident, $clip:ident, $run:ident, $run_tf:ident, $( $v:ty => $dt:path ),* ) => {
+        ($feat:literal, $tok:ty, $arch:ty, $net:ident, $clip:ident, $run:ident, $run_tf:ident, $roll_tf:ident,
+         $( $v:ty => $dt:path ),* ) => {
             $(
                 impl SortVec for $v {
                     #[inline(always)]
@@ -256,16 +269,30 @@ mod x86 {
             }
             #[target_feature(enable = $feat)]
             fn $run_tf(t: $tok, job: &Job, io: RowIo<'_>, u: Unit) {
+                if job.windows.is_some() {
+                    return $roll_tf(t, job, io, u);
+                }
                 match job.sdt {
                     $( $dt => engine::run_unit::<$arch, $v>(job, io, u, t), )*
                     _ => unreachable!(),
                 }
             }
+            // A frame of its own: inlined, the moving-window kernel's locals would add to
+            // every static call's stack (unoptimized builds keep a slot per temporary).
+            #[target_feature(enable = $feat)]
+            #[inline(never)]
+            fn $roll_tf(t: $tok, job: &Job, io: RowIo<'_>, u: Unit) {
+                match job.sdt {
+                    $( $dt => rolling::run_unit::<$arch, $v>(job, io, u, t), )*
+                    _ => unreachable!(),
+                }
+            }
         };
     }
-    entries!("avx2", Avx2, Avx2Arch, net_avx2, clip_avx2, run_avx2, run_avx2_tf,
+    entries!("avx2", Avx2, Avx2Arch, net_avx2, clip_avx2, run_avx2, run_avx2_tf, roll_avx2_tf,
         F32x8 => DType::F32, F64x4 => DType::F64, U16x16 => DType::U16);
-    entries!("avx512f,avx512bw,avx512dq,avx512vl", Avx512, Avx512Arch, net_avx512, clip_avx512, run_avx512, run_avx512_tf,
+    entries!("avx512f,avx512bw,avx512dq,avx512vl", Avx512, Avx512Arch, net_avx512, clip_avx512, run_avx512,
+        run_avx512_tf, roll_avx512_tf,
         F32x16 => DType::F32, F64x8 => DType::F64, U16x32 => DType::U16);
 }
 
@@ -304,10 +331,21 @@ mod arm {
     sv!(F64x2);
     sv!(U16x8);
     pub(crate) fn run(t: Neon, job: &Job, io: RowIo<'_>, u: Unit) {
+        if job.windows.is_some() {
+            return roll(t, job, io, u);
+        }
         match job.sdt {
             DType::F32 => engine::run_unit::<NeonArch, F32x4>(job, io, u, t),
             DType::F64 => engine::run_unit::<NeonArch, F64x2>(job, io, u, t),
             _ => engine::run_unit::<NeonArch, U16x8>(job, io, u, t),
+        }
+    }
+    #[inline(never)]
+    fn roll(t: Neon, job: &Job, io: RowIo<'_>, u: Unit) {
+        match job.sdt {
+            DType::F32 => rolling::run_unit::<NeonArch, F32x4>(job, io, u, t),
+            DType::F64 => rolling::run_unit::<NeonArch, F64x2>(job, io, u, t),
+            _ => rolling::run_unit::<NeonArch, U16x8>(job, io, u, t),
         }
     }
 }
@@ -341,10 +379,21 @@ mod wasm {
     sv!(F64x2);
     sv!(U16x8);
     pub(crate) fn run(job: &Job, io: RowIo<'_>, u: Unit) {
+        if job.windows.is_some() {
+            return roll(job, io, u);
+        }
         match job.sdt {
             DType::F32 => engine::run_unit::<Simd128Arch, F32x4>(job, io, u, ()),
             DType::F64 => engine::run_unit::<Simd128Arch, F64x2>(job, io, u, ()),
             _ => engine::run_unit::<Simd128Arch, U16x8>(job, io, u, ()),
+        }
+    }
+    #[inline(never)]
+    fn roll(job: &Job, io: RowIo<'_>, u: Unit) {
+        match job.sdt {
+            DType::F32 => rolling::run_unit::<Simd128Arch, F32x4>(job, io, u, ()),
+            DType::F64 => rolling::run_unit::<Simd128Arch, F64x2>(job, io, u, ()),
+            _ => rolling::run_unit::<Simd128Arch, U16x8>(job, io, u, ()),
         }
     }
 }

@@ -386,3 +386,113 @@ fn runs_on_the_requested_isa() {
         assert_eq!(resolve_isa(None).unwrap().name(), want);
     }
 }
+
+/// NumPy's NaN-skipping median of `v` (NaN when fewer than `min_count` values remain).
+fn nanmedian_min(v: &[f64], min_count: usize) -> f64 {
+    let mut v: Vec<f64> = v.iter().copied().filter(|x| !x.is_nan()).collect();
+    if v.len() < min_count || v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// Moving windows (centered, every second one, min_count 2) over frames interleaved with the
+/// pixels (time innermost) with NaN, into an output that is time-innermost too (windows one
+/// element apart, interleaved with the pixels), two rows on two threads.
+#[test]
+fn rolling_windows_interleaved_on_two_threads() {
+    let (nf, h, w) = (7usize, 2usize, 5usize);
+    let val = |k: usize, r: usize, p: usize| {
+        let v = value(k, r * w + p);
+        if (k + r * w + p) % 9 == 4 {
+            f64::NAN
+        } else {
+            v
+        }
+    };
+    let data: Vec<f32> = (0..h * w).flat_map(|rp| (0..nf).map(move |k| val(k, rp / w, rp % w) as f32)).collect();
+    let ptrs: Vec<*const u8> = (0..nf).map(|k| data.as_ptr().wrapping_add(k) as *const u8).collect();
+    let (shape, strides) = ([h, w], [(w * nf * 4) as isize, (nf * 4) as isize]);
+    let stack = RawStack { dtype: DType::F32, frames: &ptrs, shape: &shape, strides: &strides };
+    let roll = Rolling::centered(3, nf).min_count(2).step(2);
+    let count = roll.count;
+    let mut out = vec![-1f32; h * w * count];
+    let os = [(w * count * 4) as isize, (count * 4) as isize];
+    let raws = [RawOut { ptr: out.as_mut_ptr() as *mut u8, dtype: DType::F32, strides: &os }];
+    // SAFETY: frames read `data`; window t of pixel (r, p) writes element (r * w + p) * count + t
+    // of `out`, each once.
+    unsafe { reduce_rolling_raw(&stack, &roll, &Op::Median, &raws, &[4], &opts(2, Staging::Auto)) }.unwrap();
+    for r in 0..h {
+        for p in 0..w {
+            for t in 0..count {
+                let first = roll.start + (t * roll.step) as isize;
+                let v: Vec<f64> = (first..first + 3)
+                    .filter(|&f| (0..nf as isize).contains(&f))
+                    .map(|f| val(f as usize, r, p))
+                    .collect();
+                let want = nanmedian_min(&v, 2) as f32;
+                let got = out[(r * w + p) * count + t];
+                assert!(got == want || (got.is_nan() && want.is_nan()), "pixel ({r}, {p}) window {t}: {got} vs {want}");
+            }
+        }
+    }
+}
+
+/// Groups through the raw API, their outputs interleaved (group innermost), on two threads:
+/// each group equals a call over its own frames.
+#[test]
+fn groups_interleaved_on_two_threads() {
+    let (nf, npix) = (6usize, 7usize);
+    let frames: Vec<Vec<f64>> = (0..nf).map(|k| (0..npix).map(|p| value(k, p)).collect()).collect();
+    let ptrs: Vec<*const u8> = frames.iter().map(|f| f.as_ptr() as *const u8).collect();
+    let (shape, strides) = ([npix], [8isize]);
+    let stack = RawStack { dtype: DType::F64, frames: &ptrs, shape: &shape, strides: &strides };
+    let groups = vec![vec![0, 2, 5], vec![1, 4], vec![3]];
+    let ng = groups.len();
+    let mut out = vec![-1f64; ng * npix];
+    let os = [(ng * 8) as isize];
+    let raws = [RawOut { ptr: out.as_mut_ptr() as *mut u8, dtype: DType::F64, strides: &os }];
+    // SAFETY: frames read `frames`; group g's pixel p writes element p * ng + g of `out`, once.
+    unsafe { reduce_groups_raw(&stack, &groups, &Op::Median, &raws, &[8], &opts(2, Staging::Auto)) }.unwrap();
+    for (g, idx) in groups.iter().enumerate() {
+        for p in 0..npix {
+            let v: Vec<f64> = idx.iter().map(|&k| value(k, p)).collect();
+            assert_eq!(out[p * ng + g], nanmedian_min(&v, 1), "group {g} pixel {p}");
+        }
+    }
+}
+
+/// The safe frame-list forms: windows (range, through the window min/max path) and groups
+/// (max, through the streaming path), each output one buffer of windows or groups.
+#[test]
+fn rolling_and_group_frame_lists() {
+    let (nf, npix) = (6usize, 5usize);
+    let frames: Vec<Vec<f32>> = (0..nf).map(|k| (0..npix).map(|p| value(k, p) as f32).collect()).collect();
+    let views: Vec<&[f32]> = frames.iter().map(|f| f.as_slice()).collect();
+    let roll = Rolling::valid(3, nf);
+    let mut out = vec![0f32; roll.count * npix];
+    rolling_frames(&views, &roll, &Op::Range, &mut [Out::F32(&mut out)], &opts(1, Staging::Auto)).unwrap();
+    for t in 0..roll.count {
+        for p in 0..npix {
+            let v: Vec<f32> = (t..t + 3).map(|k| frames[k][p]).collect();
+            let want = v.iter().copied().fold(f32::MIN, f32::max) - v.iter().copied().fold(f32::MAX, f32::min);
+            assert_eq!(out[t * npix + p], want, "window {t} pixel {p}");
+        }
+    }
+    let labels = [1usize, 0, 1, 0, 0, 1];
+    let mut g = vec![0f32; 2 * npix];
+    let ng = group_frames(&views, &labels, &Op::Max, &mut [Out::F32(&mut g)], &opts(2, Staging::Auto)).unwrap();
+    assert_eq!(ng, 2);
+    for p in 0..npix {
+        for (grp, ks) in [[1usize, 3, 4], [0, 2, 5]].iter().enumerate() {
+            let want = ks.iter().map(|&k| frames[k][p]).fold(f32::MIN, f32::max);
+            assert_eq!(g[grp * npix + p], want, "group {grp} pixel {p}");
+        }
+    }
+}

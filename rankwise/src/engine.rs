@@ -100,6 +100,15 @@ pub(crate) struct Job {
     pub skew: bool,
     pub isa: Isa,
     pub threads: usize,
+    /// Moving windows: `n` is then the window, and the stack has `windows.frames` frames.
+    pub windows: Option<crate::rolling::Windows>,
+}
+
+impl Job {
+    /// Frames of the stack the job reads.
+    pub fn stack_frames(&self) -> usize {
+        self.windows.as_ref().map_or(self.n, |w| w.frames)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -365,7 +374,7 @@ fn np_mid<E: Element>(a: E, b: E) -> f64 {
 /// integer data (in every output when the sort dtype is integer; in integer outputs when
 /// normalization widened it to float), NaN otherwise.
 #[inline(always)]
-fn fill_value(job: &Job, out: DType) -> f64 {
+pub(crate) fn fill_value(job: &Job, out: DType) -> f64 {
     match (job.missing, job.stage_nodata) {
         (Missing::NoData(v), _) if !job.sdt.is_float() => v as f64,
         (_, Some(v)) if !out.is_float() => v as f64,
@@ -396,7 +405,7 @@ pub(crate) struct Scratch<A: Arch> {
 }
 
 impl<A: Arch> Scratch<A> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Scratch { f32: vec![], f64: vec![], pair: vec![] }
     }
 }
@@ -604,13 +613,13 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
 
 /// Staging tile size in bytes (all frames together). `RANKWISE_TILE_BYTES` overrides it for
 /// experiments.
-fn tile_budget() -> usize {
+pub(crate) fn tile_budget() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *B.get_or_init(|| std::env::var("RANKWISE_TILE_BYTES").ok().and_then(|s| s.parse().ok()).unwrap_or(768 * 1024))
 }
 
 #[inline(always)]
-fn norm<S: Vector>(x: S, s: S::E, o: S::E) -> S {
+pub(crate) fn norm<S: Vector>(x: S, s: S::E, o: S::E) -> S {
     // x * s + o, two roundings. Only float sort dtypes carry normalization.
     if TypeId::of::<S::E>() == TypeId::of::<f32>() || TypeId::of::<S::E>() == TypeId::of::<f64>() {
         x.mul(S::splat(x.token(), s)).add(S::splat(x.token(), o))
@@ -740,7 +749,7 @@ fn streaming<S: Vector, K: MissK, const NORM: bool>(
 }
 
 #[inline(always)]
-fn lane_bits(l: usize) -> u64 {
+pub(crate) fn lane_bits(l: usize) -> u64 {
     if l >= 64 {
         u64::MAX
     } else {
@@ -749,7 +758,7 @@ fn lane_bits(l: usize) -> u64 {
 }
 
 #[inline(always)]
-fn lowest<E: Element>() -> E {
+pub(crate) fn lowest<E: Element>() -> E {
     if TypeId::of::<E>() == TypeId::of::<f32>() || TypeId::of::<E>() == TypeId::of::<f64>() {
         E::from_f64(f64::NEG_INFINITY)
     } else {
@@ -760,7 +769,7 @@ fn lowest<E: Element>() -> E {
 /// Dispatch the block to the operation's epilogue.
 #[cfg_attr(not(target_family = "wasm"), inline(always))]
 #[cfg_attr(target_family = "wasm", inline(never))]
-fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: &mut Scratch<A>) {
+pub(crate) fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: &mut Scratch<A>) {
     let n = job.n;
     let lanes = blk.lanes;
     let mut vals = [0f64; MAXL];
@@ -1162,12 +1171,17 @@ fn mad<S: SortVec, C: SortVec<Token = S::Token> + FVector>(
         let medv = C::load(t, &med);
         let mv = C::load(t, &mcnt);
         let inf = C::splat(t, C::E::MAX);
+        // |inf - inf| (or a NaN median of -inf and +inf) is NaN, and SciPy's median of the
+        // deviations propagates it; the network must not see it.
+        let mut nan_dev = C::mask_none(t);
         for (k, (dk, v)) in d.iter_mut().zip(blk.buf).enumerate() {
             let x: C = load_group::<S, C>(v, g);
             let dev = x.sub(medv).abs();
             let valid = C::splat(t, C::E::from_usize(k)).lt(mv);
-            *dk = C::select(valid, dev, inf);
+            nan_dev = nan_dev.or(dev.nan_mask().and(valid));
+            *dk = C::select(valid.andnot(dev.nan_mask()), dev, inf);
         }
+        let nan_dev = nan_dev.bits();
         C::apply_net(t, d, &job.net_bitonic);
         let (mut dlo, mut dhi) = ([C::E::ZERO; MAXL], [C::E::ZERO; MAXL]);
         if uniform {
@@ -1181,7 +1195,7 @@ fn mad<S: SortVec, C: SortVec<Token = S::Token> + FVector>(
             }
             let m = if omit { ms[lane] } else { n };
             let bad = if omit { m == 0 } else { ms[lane] < n };
-            if bad {
+            if bad || (nan_dev >> i) & 1 == 1 {
                 vals[lane] = f64::NAN;
                 continue;
             }
