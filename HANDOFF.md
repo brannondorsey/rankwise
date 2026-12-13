@@ -71,7 +71,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets --features ran
 
 pip install -r conformance/requirements.txt
 maturin build --release -m rankwise-py/Cargo.toml -o dist && pip install --find-links dist rankwise
-python -m pytest conformance -q                           # 1,178 tests, ~1.5 min
+python -m pytest conformance -q                           # 1,418 tests (AVX-512 machine)
 
 pip install -r bench/requirements.txt                     # read its header: two packages need --no-deps
 bash bench/run_all.sh                                     # pins taskset -c 1, then charts + report

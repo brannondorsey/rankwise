@@ -8,7 +8,7 @@ NumPy 2.5.3, SciPy 1.18.1 and astropy 8.0.2 (`conformance/requirements.txt`).
 ```bash
 pip install -r conformance/requirements.txt
 maturin build --release -m rankwise-py/Cargo.toml -o dist && pip install --find-links dist rankwise
-python -m pytest conformance -q          # 1,178 tests, about a minute
+python -m pytest conformance -q          # 1,418 tests on an AVX-512 machine (3 need siril-cli)
 ```
 
 ## What is checked
@@ -18,7 +18,7 @@ python -m pytest conformance -q          # 1,178 tests, about a minute
 | `median`, `nanmedian` | `np.median`, `np.nanmedian` | identical | ✅ |
 | `quantile`, `nanquantile`, `percentile`, `nanpercentile`, all 13 methods | the same NumPy call, same form of `q`, same `out` | identical | ✅ |
 | `min`, `max`, `nanmin`, `nanmax`, `ptp` | NumPy | identical | ✅ |
-| `rolling(func=...)`: median, quantile/percentile, min, max, ptp, select_ranks, iqr, mad, clipping | xarray 2026.9 `rolling(...)` (NumPy path) and the `nan*` function over the NaN-padded `sliding_window_view`, windows under `min_periods` NaN | identical | ✅ |
+| `rolling(func=...)`: median, quantile/percentile, min, max, ptp, select_ranks, iqr, mad, clipping | xarray 2026.9 `rolling(...)` (NumPy path) and the `nan*` function over the NaN-padded `sliding_window_view` (float32 for uint8/uint16), windows under `min_periods` NaN; iqr and mad: SciPy over those windows; clipping: rankwise's own `sigma_clip_mean` / `clip_combine` on each window (its bar against astropy is below) | identical | ✅ |
 | `groupby_reduce(func=...)` | the named function on each group's frames | identical | ✅ |
 | `argmin`, `argmax`, `nanargmin`, `nanargmax` | NumPy (first occurrence; first NaN wins) | identical; all-NaN gives −1 + warning (`strict=True` raises) | ✅ |
 | `argmedian`, `argselect` | `np.argsort(a, axis, kind="stable")` at the rank(s) | identical | ✅ |
