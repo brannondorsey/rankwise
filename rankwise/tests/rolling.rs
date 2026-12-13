@@ -271,6 +271,55 @@ fn rolling_layouts_tiles_threads_and_dtypes() {
     }
 }
 
+/// uint16 widened to float32 by an identity normalization (how the Python layer follows
+/// xarray's float32 promotion) gives what the same values as float32 frames give: IQR used to
+/// interpolate and scale in float64.
+#[test]
+fn uint16_widened_to_float32_follows_float32() {
+    let (nf, w) = (40usize, 7usize);
+    let mut r = Rng(11);
+    let u: Vec<Vec<u16>> = (0..nf).map(|_| (0..NPIX).map(|_| r.next() as u16).collect()).collect();
+    let uv: Vec<&[u16]> = u.iter().map(|v| v.as_slice()).collect();
+    let f: Vec<Vec<f32>> = u.iter().map(|v| v.iter().map(|&x| x as f32).collect()).collect();
+    let fv: Vec<&[f32]> = f.iter().map(|v| v.as_slice()).collect();
+    let roll = Rolling::centered(w, nf).min_count(1);
+    let widen = Normalize { scale: None, offset: Some(vec![0.0; nf]) };
+    for &isa in &Isa::available() {
+        for op in [
+            Op::Iqr { lo: 25.0, hi: 75.0, scale: 1.3489795003921636 },
+            Op::Iqr { lo: 10.0, hi: 90.0, scale: 1.0 },
+            Op::Mad { scale: 0.6744897501960817 },
+            Op::Median,
+            Op::Quantile(QuantileSpec {
+                form: QForm::Weak,
+                out_rounding: OutRounding::CastOnce,
+                ..QuantileSpec::new(vec![0.1, 0.37])
+            }),
+            Op::Clip(Clip::sigma(1.5, 1.5)),
+        ] {
+            let nout = op.n_outputs();
+            let mut a = vec![vec![0f32; roll.count * NPIX]; nout];
+            let mut b = a.clone();
+            let opts = Options { isa: Some(isa), ..Default::default() };
+            let widened = Options { normalize: Some(widen.clone()), ..opts.clone() };
+            let mut oa: Vec<Out> = a.iter_mut().map(|x| Out::F32(x)).collect();
+            rolling_frames(&uv, &roll, &op, &mut oa, &widened).unwrap();
+            let mut ob: Vec<Out> = b.iter_mut().map(|x| Out::F32(x)).collect();
+            rolling_frames(&fv, &roll, &op, &mut ob, &opts).unwrap();
+            for j in 0..nout {
+                for i in 0..a[j].len() {
+                    assert!(
+                        same(a[j][i] as f64, b[j][i] as f64),
+                        "{isa} {op:?} out {j} i {i}: {} vs {}",
+                        a[j][i],
+                        b[j][i]
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn rolling_validation() {
     let st = stack(5, 3, 0.0, false, 1);

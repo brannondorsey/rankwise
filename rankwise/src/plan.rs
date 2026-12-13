@@ -215,7 +215,9 @@ pub(crate) fn plan(stack: &RawStack, op: &Op, outs: &[RawOut], mask: Option<&Raw
             if a < 0.0 || b > 1.0 {
                 return Err(Error::Param("Elements of `rng` must be in the range [0, 100].".into()));
             }
-            let sp = ScipyLinear { f32: in_dtype == DType::F32 && sdt == DType::F32 };
+            // uint16 widened to float32 (normalization; moving windows' float32 promotion)
+            // interpolates like float32 data, as quantiles and MAD do
+            let sp = ScipyLinear { f32: sdt_for_lerp(in_dtype, sdt) == DType::F32 };
             let tlo: Vec<_> = (0..=n).map(|m| if m == 0 { (0, 0, 0.0) } else { sp.index(a, m) }).collect();
             let thi: Vec<_> = (0..=n).map(|m| if m == 0 { (0, 0, 0.0) } else { sp.index(b, m) }).collect();
             fast_needed = Some(vec![tlo[n].0, tlo[n].1, thi[n].0, thi[n].1]);

@@ -146,6 +146,24 @@ def test_matches_xarray(isa):
                       r.reduce(lambda v, axis: np.nanquantile(v, 0.9, axis=axis)).values)
 
 
+def test_uint16_follows_float32(isa):
+    """uint16 sorts as float32 (xarray's promotion), so every result follows float32 rules: the
+    reference is the float32 windows. IQR used to interpolate and scale in float64."""
+    u = make(40, 50, np.uint16, "normal")
+    for w, center, mc in ((7, False, 1), (6, True, 3)):
+        ref = lambda fn, lead=0: reference(u, w, 0, center, 1, mc, fn, lead)  # noqa: E731
+        args = dict(center=center, min_count=mc)
+        for rng, scale in (((25, 75), 1.0), ((25, 75), "normal"), ((10, 90), 1.0), ((10, 90), "normal")):
+            identical(rw.rolling(u, w, func="iqr", rng=rng, scale=scale, **args),
+                      ref(lambda f: scipy.stats.iqr(f, axis=-1, rng=rng, scale=scale, nan_policy="omit")))
+        identical(rw.rolling(u, w, func="mad", scale="normal", **args),
+                  ref(lambda f: scipy.stats.median_abs_deviation(f, axis=-1, scale="normal", nan_policy="omit")))
+        for m in ("linear", "weibull", "nearest"):
+            identical(rw.rolling(u, w, func="quantile", q=0.37, method=m, **args),
+                      ref(lambda f: np.nanquantile(f, 0.37, axis=-1, method=m)))
+        identical(rw.rolling(u, w, func="median", **args), ref(lambda f: np.nanmedian(f, axis=-1)))
+
+
 @pytest.mark.parametrize("n", [1, 2, 6, 50])
 def test_one_dimensional(isa, n):
     """1-D input: each window's output is a 0-d view (it used to be a scalar copy)."""

@@ -18,6 +18,9 @@
   `group_frames` run all groups on one set of workers; C: `rw_group_median_f32`.
 * **Fix:** `mad` of a slice whose median is infinite (so a deviation is `inf − inf`, NaN) could
   give inf; SciPy gives NaN.
+* **Fix:** IQR of uint16 data widened to float32 (normalization in Rust, and `rolling`'s
+  float32 promotion) interpolated and scaled in float64; it now follows float32, as quantiles
+  and MAD already did, so `rolling(u16, func="iqr")` equals SciPy on the float32 windows.
 
 ## 0.2.0 (2026-12-09)
 
