@@ -943,8 +943,10 @@ def groupby_reduce(a, by, axis=0, *, func="median", **kwargs):
     ``result`` has ``axis`` replaced by one entry per group (quantiles add their leading
     dimensions first, as in NumPy). ``func`` is any rankwise reduction (``"median"``,
     ``"nanquantile"``, ``"sigma_clip_mean"``, ...) or the function itself; ``kwargs`` go to
-    it. Each group is the named function's result on that group's frames, bit for bit;
-    arg-variants (``"argmax"``, ...) report indices along the original axis.
+    it, except output arrays (``out``, ``rejected``, ``low``, ``high``, ``mask``),
+    ``return_counts`` and ``keepdims``, which are refused. Each group is the named function's
+    result on that group's frames, bit for bit; arg-variants (``"argmax"``, ...) report
+    indices along the original axis.
 
     Groups are views of ``a`` (no copies); each runs as one call with the GIL released.
     """
@@ -959,8 +961,12 @@ def groupby_reduce(a, by, axis=0, *, func="median", **kwargs):
         if name is None:
             raise TypeError("func must be a rankwise reduction (a name or the function)")
         fn = func
-    if "out" in kwargs:
-        raise TypeError("groupby_reduce allocates its result; out= is not supported")
+    # Each group's call would overwrite the caller's arrays (only the last group would be
+    # left), and extra results or kept axes would be stacked into the result.
+    bad = [k for k in ("out", "rejected", "low", "high", "mask") if k in kwargs]
+    bad += [k for k in ("return_counts", "keepdims") if kwargs.get(k)]
+    if bad:
+        raise TypeError(f"groupby_reduce allocates its result; {', '.join(k + '=' for k in bad)} not supported")
     labels = np.asarray(by)
     if _is_frame_list(a):
         if axis not in (None, 0):
@@ -982,6 +988,8 @@ def groupby_reduce(a, by, axis=0, *, func="median", **kwargs):
             frames.append(arr[tuple(idx)])
     if labels.shape != (len(frames),):
         raise ValueError(f"by must have one label per frame ({len(frames)}), got shape {labels.shape}")
+    if not frames:
+        raise ValueError("cannot reduce an empty axis")
     groups, inverse = np.unique(labels, return_inverse=True)
     members = [np.flatnonzero(inverse == g) for g in range(len(groups))]
     results = []
@@ -990,8 +998,8 @@ def groupby_reduce(a, by, axis=0, *, func="median", **kwargs):
         if name in _ARGS:
             r = np.where(r >= 0, m[np.clip(r, 0, None)], r)
         results.append(r)
-    lead = results[0].ndim - frames[0].ndim if results else 0
-    res = np.stack(results, axis=lead + axis) if results else np.empty((0,))
+    lead = results[0].ndim - np.ndim(frames[0])
+    res = np.stack(results, axis=lead + axis)
     return res, groups
 
 

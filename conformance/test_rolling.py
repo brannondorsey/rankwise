@@ -237,3 +237,13 @@ def test_groupby_reduce_rejects():
         rw.groupby_reduce(x, by, func=np.median)
     res, _ = rw.groupby_reduce(x, by, func=rw.median)
     identical(res, np.stack([np.median(x[by == g], axis=0) for g in (0, 1)]))
+    # outputs would be overwritten group after group; extra results would be stacked in
+    for kw in (dict(rejected=np.zeros(4, np.uint16)), dict(return_counts=True), dict(low=None)):
+        with pytest.raises(TypeError):
+            rw.groupby_reduce(x, by, func="sigma_clip_mean", **kw)
+    with pytest.raises(TypeError):
+        rw.groupby_reduce(x, by, func="median", keepdims=True)
+    res, _ = rw.groupby_reduce(x, by, func="median", keepdims=False)
+    identical(res, np.stack([np.median(x[by == g], axis=0) for g in (0, 1)]))
+    with pytest.raises(ValueError):
+        rw.groupby_reduce(x[:0], [], func="median")
