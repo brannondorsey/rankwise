@@ -171,6 +171,13 @@ def test_errors():
         rw.nanquantile(y, 0.5, axis=0, method=IC, weights=np.array([1.0, 0, 0, 0, 0]))
     with pytest.raises(ValueError, match="Quantiles must be in the range"):
         rw.quantile(x, 1.5, axis=0, method=IC, weights=w)
+    # NumPy's other shape errors, raised by both: weights shaped unlike 1-D input with
+    # axis=None, and a q with more than two dimensions
+    for f in (rw.quantile, np.quantile):
+        with pytest.raises(TypeError, match="Axis must be specified when shapes of a and weights differ."):
+            f(x[:, 0], 0.5, method=IC, weights=np.ones(4))
+        with pytest.raises(ValueError, match="q must be a scalar or 1d"):
+            f(x, np.full((1, 1, 1), 0.5), axis=0, method=IC, weights=w)
 
 
 def test_review_regressions(isa):

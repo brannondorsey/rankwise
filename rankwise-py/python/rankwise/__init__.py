@@ -417,11 +417,13 @@ def _quantile_impl(a, q, axis, out, method, keepdims, *, omit, percent, nodata, 
     return res
 
 
-def _weight_spec(s: _Stack, weights):
+def _weight_spec(s: _Stack, weights, axis):
     """Validate ``weights`` as NumPy does; return (per-frame list, weight-map spec, keep-alive)."""
     w = np.asanyarray(weights)
     is_list = isinstance(s.keep, list)
     full = (s.n,) + tuple(s.shape) if is_list else s.keep.shape
+    if axis is None and not is_list and w.shape != tuple(full):
+        raise TypeError("Axis must be specified when shapes of a and weights differ.")
     if w.shape != tuple(full) and w.shape != (s.n,):
         raise ValueError("Shape of weights must be consistent with shape of a along specified axis.")
     if w.dtype.kind not in "biuf":
@@ -467,7 +469,9 @@ def _weighted_quantile(a, q, axis, out, method, keepdims, weights, *, omit, perc
         cmp = "f64"  # NumPy casts the cdf to q's float dtype; integer q compares in float64
     s = _prep(a, axis)
     _check_nodata(s, nodata)
-    per_frame, wmap, wkeep = _weight_spec(s, weights)
+    per_frame, wmap, wkeep = _weight_spec(s, weights, axis)
+    if qa.ndim > 2:  # NumPy checks this after the weights
+        raise ValueError("q must be a scalar or 1d")
     work, final, copy = _prepare_out(out, s.shape, np.dtype(s.dtype), keepdims, s.axis, lead=qa.shape)
     work2 = work.reshape((flat.size,) + tuple(s.shape))
     op = {"kind": "wquantile", "q": [float(x) for x in flat], "cmp": cmp}
