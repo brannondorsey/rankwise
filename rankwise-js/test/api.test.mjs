@@ -156,6 +156,18 @@ shared("a stack deeper than 8,190 frames goes in as one array", (rw) => {
   assert.deepEqual(rw.median(x, { shape: [n, 3] }), Float32Array.of(4500, 4501, 4502));
 });
 
+shared("per-frame scale, offset and weights reach the deepest stack", (rw) => {
+  // three lists of 65,535 values: the request outgrew what a spread call can pass
+  const n = rw.maxFrames;
+  const x = Float32Array.from({ length: n * 3 }, (_, j) => (j % 3) + 1); // pixel i is i + 1 in every frame
+  const two = new Float64Array(n).fill(2);
+  const one = new Float64Array(n).fill(1);
+  const mask = new Uint8Array(n * 3);
+  const r = rw.clipCombine(x, { shape: [n, 3], scale: two, offset: one, weights: one, returnCounts: true, mask });
+  assert.deepEqual(r.value, Float32Array.of(3, 5, 7));
+  assert.deepEqual([...r.low, ...r.high], [0, 0, 0, 0, 0, 0]);
+});
+
 shared("errors carry a kind and leave the instance usable", async (rw) => {
   const x = frames(5, 10, (k, i) => k + i);
   assert.throws(() => rw.quantile(x, 1.5), RangeError);

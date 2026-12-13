@@ -2,7 +2,7 @@
 // Each array the request touches becomes a segment, and addresses are `(i + 1) * 2^40 +
 // byte offset` into segment i; the addon bounds-checks every region before running.
 
-import { DTYPES, ZeroCopyArray, check, cStrides } from "./core.js";
+import { DTYPES, ZeroCopyArray, append, check, cStrides } from "./core.js";
 
 const SEGMENT = 2 ** 40;
 const MAX_SEGMENTS = 8190; // (i + 1) * 2^40 stays an exact integer in a double
@@ -118,7 +118,7 @@ export class NativeEngine {
         req.push(DTYPES.bool.code, ...ms.filter((_, d) => d !== s.axis));
       }
     } else req.push(0);
-    req.push(...tail);
+    append(req, tail);
     return { req: Float64Array.from(req), segs, narrow };
   }
 
