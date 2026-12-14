@@ -375,6 +375,9 @@ export class Rankwise {
   // ---------------------------------------------------------------- quantiles
 
   #quantile(x, q, opts, { omit, percent }) {
+    // NumPy's weights= is in the Python, Rust and C APIs only; dropping it would return the
+    // unweighted quantile
+    if (opts.weights != null) throw new TypeError("weighted quantiles (weights) are not in the JavaScript package yet");
     const method = opts.method ?? "linear";
     const mi = METHODS.indexOf(method);
     if (mi < 0) throw new RangeError(`${JSON.stringify(method)} is not a valid method. Use one of: ${METHODS.join(", ")}`);

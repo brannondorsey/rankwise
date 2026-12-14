@@ -150,6 +150,7 @@ on `wasm32-wasip1` with simd128. JS-only differences:
 * **`nanquantile` on float32 with a list `q`** always returns float64; NumPy returns float32
   when the first slice is all-NaN (an `apply_along_axis` artifact the Python package copies).
 * **No warnings** for all-NaN slices (NumPy's `RuntimeWarning`).
-* **No weighted quantiles yet**: `weights=` is in the Python, Rust and C APIs only.
+* **No weighted quantiles yet**: `weights=` is in the Python, Rust and C APIs only; the JS
+  quantile functions throw a `TypeError` when given `weights`.
 * **Signed zeros**: WebAssembly follows x86 on every host; the native addon follows its ISA, as the
   other libraries do (see design.md).
