@@ -179,7 +179,7 @@ against 5.2 s for Bottleneck's float32 `nanmedian` (25×) and 24 s for NumPy
 ## Correctness
 
 "Identical" means the same dtype and the same values under IEEE equality, NaN equal to NaN.
-The conformance suite runs 1,178 tests on every ISA the CPU has, against pinned NumPy
+The conformance suite runs 1,349 tests on every ISA the CPU has, against pinned NumPy
 2.5.3, SciPy 1.18.1 and astropy 8.0.2: every stack depth from 1 to 17 plus 31–33, 63–65,
 127–129, 255, 256, 511 and 512; partial vectors; float32, float64 and uint16; every axis,
 frame lists, memory maps, negative and power-of-two strides; NaN from none to all-NaN slices,
@@ -282,12 +282,12 @@ rustup target add wasm32-unknown-unknown && node rankwise-js/scripts/build.mjs -
 
 Rust 1.89 or later (AVX-512 intrinsics are stable from 1.89); no nightly features.
 
-## Scope of v0.1
+## Scope
 
-Up to 512 frames per call (stream row strips for more pixels); float32, float64 and uint16
-(uint8 widened). Not yet: rolling windows and grouped reductions, weighted quantiles, stacks
-deeper than 512, linear-fit clipping and generalized ESD, R and Julia bindings. rankwise is a
-kernel, not a stacker: no I/O, registration or calibration.
+Up to 65,535 frames per call (stream row strips for more pixels); float32, float64 and uint16
+(uint8 widened). Not yet: rolling windows and grouped reductions, weighted quantiles,
+linear-fit clipping and generalized ESD, R and Julia bindings. rankwise is a kernel, not a
+stacker: no I/O, registration or calibration.
 
 ## License
 

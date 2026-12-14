@@ -2,7 +2,7 @@
 // Each array the request touches becomes a segment, and addresses are `(i + 1) * 2^40 +
 // byte offset` into segment i; the addon bounds-checks every region before running.
 
-import { DTYPES, ZeroCopyArray, check, cStrides } from "./core.js";
+import { DTYPES, ZeroCopyArray, append, check, cStrides } from "./core.js";
 
 const SEGMENT = 2 ** 40;
 const MAX_SEGMENTS = 8190; // (i + 1) * 2^40 stays an exact integer in a double
@@ -76,7 +76,14 @@ export class NativeEngine {
     if (s.kind === "frames") {
       shape = [s.npix];
       strides = [esz];
-      frameAddrs = s.frames.map((f) => at(widen ? Uint16Array.from(f) : f));
+      if (s.flat) {
+        // one array split along its first axis: one segment, frames at offsets (so a stack
+        // deeper than MAX_SEGMENTS frames still fits)
+        const data = widen ? Uint16Array.from(s.flat) : s.flat;
+        frameAddrs = Array.from({ length: s.n }, (_, k) => at(data, k * s.npix * esz));
+      } else {
+        frameAddrs = s.frames.map((f) => at(widen ? Uint16Array.from(f) : f));
+      }
     } else {
       const st = cStrides(s.shape, esz);
       shape = s.outShape;
@@ -102,7 +109,8 @@ export class NativeEngine {
     if (mask) {
       req.push(1);
       if (s.kind === "frames") {
-        for (const f of mask.frames) req.push(at(f));
+        if (mask.flat) for (let k = 0; k < s.n; k++) req.push(at(mask.flat, k * s.npix));
+        else for (const f of mask.frames) req.push(at(f));
         req.push(DTYPES.bool.code, 1);
       } else {
         const ms = cStrides(s.shape, 1);
@@ -110,7 +118,7 @@ export class NativeEngine {
         req.push(DTYPES.bool.code, ...ms.filter((_, d) => d !== s.axis));
       }
     } else req.push(0);
-    req.push(...tail);
+    append(req, tail);
     return { req: Float64Array.from(req), segs, narrow };
   }
 

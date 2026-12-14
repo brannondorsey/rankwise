@@ -59,6 +59,13 @@ export function prod(s) {
   return p;
 }
 
+/** Push the values of `src` onto `dst`. Not `dst.push(...src)`: a spread call passes each value
+ * as an argument on the stack, which overflows past about 120,000 (per-frame lists of a deep
+ * stack). */
+export function append(dst, src) {
+  for (const v of src) dst.push(v);
+}
+
 export function cStrides(shape, size) {
   const s = new Array(shape.length);
   let acc = size;

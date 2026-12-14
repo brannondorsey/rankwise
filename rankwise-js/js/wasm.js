@@ -1,7 +1,7 @@
 // The WebAssembly engine: loads the simd128 or portable module, and runs requests on its
 // linear memory, streaming inputs in cache-sized chunks when they live outside it.
 
-import { DTYPES, Rankwise, ZeroCopyArray, check, cStrides } from "./core.js";
+import { DTYPES, Rankwise, ZeroCopyArray, append, check, cStrides } from "./core.js";
 
 // A 30-byte module using one SIMD instruction: validates only where simd128 is supported.
 const SIMD_PROBE = new Uint8Array([
@@ -372,9 +372,12 @@ export class WasmEngine {
         }
         const req = [...head, 1, len, esz, ...faddr, nout];
         for (let j = 0; j < nout; j++) req.push(has[j] ? oaddr[j] : 0, odt[j].code, odt[j].size);
-        if (mask) req.push(1, ...maddr, DTYPES.bool.code, 1);
-        else req.push(0);
-        req.push(...tail);
+        if (mask) {
+          req.push(1);
+          append(req, maddr);
+          req.push(DTYPES.bool.code, 1);
+        } else req.push(0);
+        append(req, tail);
         new Float64Array(heap, raddr, req.length).set(req);
         check(this.#x.rw_reduce(raddr, req.length), this.#message);
         if (this.memory.buffer !== heap) mkViews(); // the kernel grew memory
@@ -432,7 +435,7 @@ export class WasmEngine {
       for (let k = 0; k < s.n; k++) req.push(maddr + k * ms[ax]);
       req.push(DTYPES.bool.code, ...ms.filter((_, d) => d !== ax));
     } else req.push(0);
-    req.push(...tail);
+    append(req, tail);
     new Float64Array(this.memory.buffer, raddr, req.length).set(req);
     check(this.#x.rw_reduce(raddr, req.length), this.#message);
     const heap = this.memory.buffer;
@@ -453,7 +456,8 @@ export class WasmEngine {
     const fstride = Math.ceil((Math.max(64, Math.min(s.npix, this.chunkBytes / (s.n * esz))) * esz) / 64) * 64 + 64;
     const req = [...head, 1, s.npix, esz];
     for (let k = 0; k < s.n; k++) req.push(65536 + k * fstride);
-    req.push(0, 0, ...tail);
+    req.push(0, 0);
+    append(req, tail);
     const p = this.malloc(req.length * 8);
     try {
       new Float64Array(this.memory.buffer, p, req.length).set(req);

@@ -81,8 +81,10 @@ fn run_f32(st: &[Vec<f32>], op: &Op, opts: &Options, nout: usize, dt: DType) -> 
     }
 }
 
-const NS: &[usize] =
-    &[1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128, 129, 255, 256, 300, 511, 512];
+const NS: &[usize] = &[
+    1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128, 129, 255, 256, 300, 511, 512,
+    513, 1000, 1024, 1025, 2049, 4096,
+];
 const NPIX: usize = 77; // leaves a partial vector on every ISA
 
 #[test]
@@ -148,7 +150,7 @@ fn quantiles_all_methods_and_forms() {
         }
     };
     for &isa in &isas() {
-        for &n in &[1usize, 2, 5, 16, 31, 40, 129] {
+        for &n in &[1usize, 2, 5, 16, 31, 40, 129, 1025] {
             let st = stack(n, NPIX, 0.15, false, n as u64 + 99);
             for method in QuantileMethod::ALL {
                 for form in [QForm::Weak, QForm::F64, QForm::F32] {
@@ -283,7 +285,7 @@ fn astropy_clip(c: &[f64], lo_s: f64, hi_s: f64, maxiters: i32) -> (f64, f64) {
 #[test]
 fn sigma_clip_matches_astropy_algorithm() {
     for &isa in &isas() {
-        for &n in &[1usize, 2, 3, 4, 8, 15, 16, 31, 40, 64, 127, 255] {
+        for &n in &[1usize, 2, 3, 4, 8, 15, 16, 31, 40, 64, 127, 255, 600, 2049] {
             let mut st = stack(n, NPIX, 0.03, false, n as u64 * 17 + 3);
             // outliers
             let mut r = Rng(n as u64 + 1);
@@ -329,7 +331,7 @@ fn sigma_clip_matches_astropy_algorithm() {
 #[test]
 fn isas_agree_bit_for_bit() {
     let all = isas();
-    for &n in &[7usize, 31, 64, 200] {
+    for &n in &[7usize, 31, 64, 200, 1500] {
         let st = stack(n, 1001, 0.05, false, 42 + n as u64);
         let ops = [
             Op::Median,
@@ -603,6 +605,124 @@ fn misaligned_frames_agree() {
             }
             assert_eq!(want.len(), nout);
         }
+    }
+}
+
+#[test]
+fn deepest_stack() {
+    // MAX_FRAMES frames, every ISA: median, a rank pair and a clipped mean
+    let n = MAX_FRAMES;
+    let npix = 19;
+    let st = stack(n, npix, 0.01, false, 5);
+    for &isa in &isas() {
+        let opts = Options { isa: Some(isa), nan: NanPolicy::Omit, ..Default::default() };
+        let med = run_f32(&st, &Op::Median, &opts, 1, DType::F64);
+        let sel = run_f32(&st, &Op::SelectRanks(vec![0, n / 3, n - 1]), &opts, 3, DType::F64);
+        for p in 0..npix {
+            let mut c = column(&st, p);
+            sort_nan_last(&mut c);
+            let m = c.iter().filter(|x| !x.is_nan()).count();
+            let want = if m % 2 == 1 { c[m / 2] as f64 } else { ((c[m / 2 - 1] + c[m / 2]) * 0.5) as f64 };
+            assert!(same(med[0][p], want), "{isa} p={p}");
+            for (j, &r) in [0, n / 3, n - 1].iter().enumerate() {
+                assert!(same(sel[j][p], c[r] as f64), "{isa} p={p} r={r}");
+            }
+        }
+    }
+    let views: Vec<&[f32]> = st.iter().map(|v| v.as_slice()).collect();
+    assert!(median_frames(&views, &mut vec![0f32; npix]).is_ok());
+    let more: Vec<&[f32]> = views.iter().copied().chain(std::iter::once(views[0])).collect();
+    assert_eq!(median_frames(&more, &mut vec![0f32; npix]), Err(Error::BadDepth(n + 1)));
+}
+
+#[test]
+fn deepest_stack_uint16_indices_and_counts() {
+    // MAX_FRAMES uint16 frames: frame indices reach 65,534, next to the "no index" marker, and
+    // counts of valid values reach 65,535, both carried in uint16 lanes
+    let (n, npix, nd) = (MAX_FRAMES, 9, 7u16);
+    let mut r = Rng(23);
+    let mut u: Vec<Vec<u16>> = (0..n).map(|_| (0..npix).map(|_| 100 + (r.next() % 900) as u16).collect()).collect();
+    for p in 0..npix {
+        match p % 3 {
+            0 => u[n - 1][p] = 5000, // the unique maximum in the last frame
+            1 => u[n - 1][p] = 0,    // the unique minimum in the last frame
+            _ => {}
+        }
+    }
+    u[n - 1][2] = nd; // pixel 2: the last frame is missing
+    u[0][5] = 65535; // the integer maximum, which missing values also sort as
+    let views: Vec<&[u16]> = u.iter().map(|v| v.as_slice()).collect();
+    let run = |op: &Op, opts: &Options| {
+        let mut out = vec![0i64; npix];
+        reduce_frames(&views, op, &mut [Out::I64(&mut out)], None, opts).unwrap();
+        out
+    };
+    let ranks = [0, n / 2, n - 1];
+    for &isa in &isas() {
+        let all = Options { isa: Some(isa), ..Default::default() };
+        let omit = Options { isa: Some(isa), nodata: Some(nd as f64), ..Default::default() };
+        let amax = run(&Op::ArgMax, &all);
+        let amin = run(&Op::ArgMin, &all);
+        let arank: Vec<Vec<i64>> = ranks.iter().map(|&k| run(&Op::ArgRank(ArgRank::Fixed(k)), &all)).collect();
+        let amed = run(&Op::ArgRank(ArgRank::Median), &omit);
+        let mut med = vec![0f64; npix];
+        reduce_frames(&views, &Op::Median, &mut [Out::F64(&mut med)], None, &omit).unwrap();
+        for p in 0..npix {
+            let c: Vec<u16> = u.iter().map(|f| f[p]).collect();
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&k| c[k]); // stable, as np.argsort(kind="stable")
+            assert_eq!(amax[p] as usize, (0..n).rev().max_by_key(|&k| c[k]).unwrap(), "{isa} argmax p={p}");
+            assert_eq!(amin[p] as usize, (0..n).min_by_key(|&k| c[k]).unwrap(), "{isa} argmin p={p}");
+            for (j, &k) in ranks.iter().enumerate() {
+                assert_eq!(arank[j][p] as usize, order[k], "{isa} argrank {k} p={p}");
+            }
+            // nodata: valid values in frame order, missing ones last
+            let valid: Vec<usize> = order.iter().copied().filter(|&k| c[k] != nd).collect();
+            let m = valid.len();
+            assert_eq!(m, if p == 2 { n - 1 } else { n });
+            assert_eq!(amed[p] as usize, valid[(m - 1) / 2], "{isa} nodata argmedian p={p}");
+            let want = (c[valid[(m - 1) / 2]] as f64 + c[valid[m / 2]] as f64) * 0.5;
+            assert_eq!(med[p], want, "{isa} nodata median p={p}");
+        }
+        assert_eq!((amax[0], amin[1]), ((n - 1) as i64, (n - 1) as i64), "{isa}");
+    }
+}
+
+#[test]
+fn deep_stack_memory_paths() {
+    // Past 2^18 table entries, quantile indices are computed per lane: same results as tables.
+    let n = 1000;
+    let npix = 37;
+    let st = stack(n, npix, 0.2, true, 77);
+    let qs: Vec<f64> = (0..300).map(|i| i as f64 / 299.0).collect();
+    for &isa in &isas() {
+        let opts = Options { isa: Some(isa), nan: NanPolicy::Omit, ..Default::default() };
+        let all = run_f32(&st, &Op::Quantile(QuantileSpec::new(qs.clone())), &opts, qs.len(), DType::F64);
+        for (j, &q) in qs.iter().enumerate().step_by(13) {
+            let one = run_f32(&st, &Op::Quantile(QuantileSpec::new(vec![q])), &opts, 1, DType::F64);
+            assert!(all[j].iter().zip(&one[0]).all(|(a, b)| same(*a, *b)), "{isa} q={q}");
+        }
+        // the minimum and maximum alone keep the hybrid network
+        let o2 = Options { isa: Some(isa), ..Default::default() };
+        for ranks in [vec![0], vec![n - 1], vec![0, n - 1]] {
+            let got = run_f32(&st, &Op::SelectRanks(ranks.clone()), &o2, ranks.len(), DType::F32);
+            for p in 0..npix {
+                let mut c = column(&st, p);
+                sort_nan_last(&mut c);
+                for (j, &r) in ranks.iter().enumerate() {
+                    assert!(same(got[j][p], c[r] as f64), "{isa} r={r}");
+                }
+            }
+        }
+    }
+    // Staging::Skew on a deep stack uses a tile (the skew ring grows as n²)
+    let n = 2000;
+    let st = stack(n, 41, 0.0, false, 78);
+    for &isa in &isas() {
+        let o = |staging| Options { isa: Some(isa), staging, ..Default::default() };
+        let a = run_f32(&st, &Op::Median, &o(Staging::Never), 1, DType::F64);
+        let b = run_f32(&st, &Op::Median, &o(Staging::Skew), 1, DType::F64);
+        assert!(a[0].iter().zip(&b[0]).all(|(x, y)| same(*x, *y)), "{isa} skew");
     }
 }
 

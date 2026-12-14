@@ -36,9 +36,9 @@ pub enum rw_status {
     RW_ERR_INTERNAL = 7,
 }
 
-/// Deepest stack v0.1 reduces.
+/// Deepest stack rankwise reduces.
 // A literal so cbindgen can emit it (it cannot evaluate `rankwise::MAX_FRAMES`).
-pub const RW_MAX_FRAMES: usize = 512;
+pub const RW_MAX_FRAMES: usize = 65535;
 const _: () = assert!(RW_MAX_FRAMES == rankwise::MAX_FRAMES);
 
 /// Rejection algorithms.
@@ -262,7 +262,7 @@ pub extern "C" fn rw_status_string(s: i32) -> *const c_char {
     // parameter is undefined behavior.
     const ALL: [(rw_status, &CStr); 8] = [
         (rw_status::RW_OK, c"ok"),
-        (rw_status::RW_ERR_DEPTH, c"stack depth out of range (1..=512 frames)"),
+        (rw_status::RW_ERR_DEPTH, c"stack depth out of range (1..=65535 frames)"),
         (rw_status::RW_ERR_SHAPE, c"sizes disagree"),
         (rw_status::RW_ERR_PARAM, c"parameter out of range"),
         (rw_status::RW_ERR_DTYPE, c"unsupported dtype"),
@@ -715,6 +715,42 @@ mod tests {
         assert_eq!(s, rw_status::RW_OK);
         assert_eq!(rej[0], 1);
         let s = unsafe { rw_median_f32(ptrs.as_ptr(), 0, 33, out.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_ERR_DEPTH);
+    }
+
+    /// `RW_MAX_FRAMES` frames reduce (the last frame index is 65,534); one more is refused.
+    #[test]
+    #[cfg_attr(miri, ignore = "65,535-frame networks: hours under Miri")]
+    fn depth_limit() {
+        let (n, npix) = (RW_MAX_FRAMES, 4);
+        // frame k holds k at every pixel, except a maximum in the last frame at pixel 0
+        let mut data: Vec<f32> = (0..(n + 1) * npix).map(|i| (i / npix) as f32).collect();
+        data[(n - 1) * npix] = 1e9;
+        let ptrs: Vec<*const f32> = (0..n + 1).map(|k| data[k * npix..].as_ptr()).collect();
+        let mut out = vec![0f32; npix];
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), n, npix, out.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(out, [32767.0; 4]);
+        let mut idx = vec![0i64; npix];
+        let s = unsafe { rw_arg_f32(ptrs.as_ptr(), n, npix, 1, 0, idx.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(idx, [n as i64 - 1; 4]);
+        let mut rej = vec![0u16; npix];
+        let c = rw_clip_sigma(3.0, 3.0, 5);
+        let s = unsafe { rw_clip_mean_f32(ptrs.as_ptr(), n, npix, &c, out.as_mut_ptr(), rej.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(rej[0], 1);
+        let u: Vec<u16> = (0..(n + 1) * npix).map(|i| (i / npix) as u16).collect();
+        let uptrs: Vec<*const u16> = (0..n + 1).map(|k| u[k * npix..].as_ptr()).collect();
+        let mut med = vec![0f64; npix];
+        let s = unsafe { rw_median_u16(uptrs.as_ptr(), n, npix, 0, med.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(med, [32767.5; 4]); // frame 0 holds the nodata value 0: 1..=65534 remain
+        let s = unsafe { rw_median_f32(ptrs.as_ptr(), n + 1, npix, out.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_ERR_DEPTH);
+        let s = unsafe { rw_median_u16(uptrs.as_ptr(), n + 1, npix, -1, med.as_mut_ptr()) };
+        assert_eq!(s, rw_status::RW_ERR_DEPTH);
+        let s = unsafe { rw_clip_mean_f32(ptrs.as_ptr(), n + 1, npix, &c, out.as_mut_ptr(), rej.as_mut_ptr()) };
         assert_eq!(s, rw_status::RW_ERR_DEPTH);
     }
 

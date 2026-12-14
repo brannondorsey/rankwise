@@ -13,8 +13,8 @@ original handoff (Brannon has it; its §4 facts are all folded into [docs/confor
 1. **Done.** Every v0.1 scope item: `select_ranks`, median, 13 NumPy quantile methods,
    min/max/ptp, arg-variants, trimmed mean/IQR/MAD, five rejection algorithms with
    astropy/Siril/PixInsight presets, NaN and `nodata`, f32/f64/u16 (u8 widened), any axis or
-   frame lists, n ≤ 512, AVX-512/AVX2/NEON/portable chosen at runtime. Rust crate, C ABI +
-   header, abi3 Python wheel. 1,178 conformance tests pass on every ISA.
+   frame lists, n ≤ 65,535, AVX-512/AVX2/NEON/portable chosen at runtime. Rust crate, C ABI +
+   header, abi3 Python wheel. 1,349 conformance tests pass on every ISA.
 2. **Speed (one core, AVX-512, vs the fastest alternative):** sigma clip 20×, median 22×
    (31 × 2048²); ≥ 7.2× at every depth 8–511; real GEFS quantiles 76×; real Landsat uint16
    nodata median 25×; end to end with FITS reads 8–13×. Targets were ≥ 5×.
@@ -45,7 +45,7 @@ original handoff (Brannon has it; its §4 facts are all folded into [docs/confor
 |---|---|
 | `rankwise/` | Core crate. `build.rs` emits register-resident networks (n = 2..32) to `$OUT_DIR/unrolled.rs`. |
 | `rankwise/src/simd/` | `Vector` trait; `avx512.rs`, `avx2.rs`, `neon.rs`, `scalar.rs` (portable, AVX2 lane counts); `resolve_isa`, `set_isa_override`. |
-| `rankwise/src/netgen.rs`, `net.rs` | Batcher networks, rank pruning (backwards liveness), bitonic merge; `NetPlan` = Trivial / Unrolled / Hybrid / Interp. |
+| `rankwise/src/netgen.rs`, `net.rs` | Batcher networks, rank pruning (backwards liveness), bitonic merge; `NetPlan` = Trivial / Unrolled / Hybrid / Interp / Deep (blocked bitonic, AVX-512 past 768 frames). |
 | `rankwise/src/plan.rs` | Validation, ISA resolution, staging decision (`DEEP_STAGE = 96`, `CONFLICT_STAGE = 48`), threading, `describe()`. |
 | `rankwise/src/engine.rs` | Per-block pipeline: load/stage, normalize, NaN/nodata masks, sort/select, epilogues. |
 | `rankwise/src/clip.rs` | Rejection: per-lane rank bounds, sigma/MAD/median-sigma/winsorized/percentile, astropy final mask. |
@@ -71,7 +71,7 @@ cargo fmt --all --check && cargo clippy --workspace --all-targets --features ran
 
 pip install -r conformance/requirements.txt
 maturin build --release -m rankwise-py/Cargo.toml -o dist && pip install --find-links dist rankwise
-python -m pytest conformance -q                           # 1,178 tests, ~1.5 min
+python -m pytest conformance -q                           # 1,349 tests, ~1.5 min
 
 pip install -r bench/requirements.txt                     # read its header: two packages need --no-deps
 bash bench/run_all.sh                                     # pins taskset -c 1, then charts + report
@@ -151,7 +151,8 @@ Each has a recommendation; go ahead with it unless Brannon says otherwise.
 
 * Rolling windows and grouped reductions.
 * Weighted median and quantiles.
-* More than 512 frames (`MAX_FRAMES` in `lib.rs`; the hybrid network and tile sizes assume it).
+* ~~More than 512 frames.~~ Done: up to 65,535 with the blocked bitonic network (`net.rs`,
+  `NetPlan::Deep`).
 * Linear-fit clipping and generalized ESD. These break v0.1's "kept is exactly
   `v_lo <= x <= v_hi`" rescan trick, so frame identity has to ride through the network.
 * R and Julia bindings (the C ABI is the base), xarray/dask helpers, and a Siril script.

@@ -34,6 +34,10 @@ jobs:
         run: cargo test --profile ci -p rankwise --features ndarray --test oracle
         env:
           RANKWISE_ISA: scalar
+      - name: Blocked deep network on every ISA (forced from 41 frames)
+        run: cargo test --profile ci -p rankwise --features ndarray --test oracle
+        env:
+          RANKWISE_DEEP_NET: "40"
 
   debug:
     name: Debug assertions (oracle)
@@ -76,6 +80,10 @@ jobs:
         run: cargo miri test -p rankwise-capi
         env:
           RANKWISE_ISA: scalar
+      - name: Blocked deep network on every ISA (forced from 41 frames)
+        run: cargo test --release -p rankwise --test oracle
+        env:
+          RANKWISE_DEEP_NET: "40"
 
   msrv:
     name: MSRV (1.89)
