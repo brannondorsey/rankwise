@@ -12,8 +12,9 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyDict, PyList, PyRange, PyRangeMethods};
 use rankwise::{
-    presets, reduce_raw, ArgRank, Center, Clip, Combine, DType, Error, Isa, NanPolicy, Normalize, Op, Options,
-    OutRounding, Precision, QForm, QuantileMethod, QuantileSpec, RawMask, RawOut, RawStack, Rejection, Spread, Staging,
+    presets, reduce_raw, reduce_raw_weighted, ArgRank, Center, Clip, Combine, DType, Error, Isa, NanPolicy, Normalize,
+    Op, Options, OutRounding, Precision, QForm, QuantileMethod, QuantileSpec, RawMask, RawOut, RawStack, Rejection,
+    Spread, Staging, WeightedQuantileSpec,
 };
 
 fn err(e: Error) -> PyErr {
@@ -143,6 +144,13 @@ fn parse_op(d: &Bound<'_, PyDict>) -> PyResult<Op> {
                 out_rounding,
             })
         }
+        "wquantile" => Op::WeightedQuantile(WeightedQuantileSpec {
+            q: req(d, "q")?,
+            cmp: match req::<String>(d, "cmp")?.as_str() {
+                "f32" => DType::F32,
+                _ => DType::F64,
+            },
+        }),
         "min" => Op::Min,
         "max" => Op::Max,
         "range" => Op::Range,
@@ -372,8 +380,8 @@ fn pick(spans: &[Span], i: usize) -> PyResult<&Span> {
 
 /// One output: its array (`None` if not requested), dtype name and byte strides.
 type OutSpec<'py> = (Option<Bound<'py, PyAny>>, String, Vec<isize>);
-/// The rejection map: its arrays, where its frames start (`frame_src`/`frame_off` as for the
-/// input), dtype name and strides.
+/// The rejection map (or a weight map): its arrays, where its frames start
+/// (`frame_src`/`frame_off` as for the input), dtype name and strides.
 type MaskSpec<'py> = (Vec<Bound<'py, PyAny>>, Bound<'py, PyAny>, Bound<'py, PyAny>, String, Vec<isize>);
 
 /// Where frames start: array index and byte offset of each.
@@ -471,12 +479,13 @@ fn map_frames_disjoint(addrs: &[usize], shape: &[usize], strides: &[isize], item
 }
 
 /// Run one reduction over frames `k`: element 0 at byte `frame_off[k]` of array
-/// `src[frame_src[k]]`, each laid out as `shape`/`strides`. Every layout is checked against its
-/// array first (see the module docs); the GIL is released while the kernels run, with every
-/// array held by this call.
+/// `src[frame_src[k]]`, each laid out as `shape`/`strides`. `wmap`, for weighted quantiles with
+/// one weight per value, is a second stack read like the input (its own arrays, offsets and
+/// strides). Every layout is checked against its array first (see the module docs); the GIL is
+/// released while the kernels run, with every array held by this call.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (op, in_dtype, src, frame_src, frame_off, shape, strides, outs, mask, opts))]
+#[pyo3(signature = (op, in_dtype, src, frame_src, frame_off, shape, strides, outs, mask, opts, wmap=None))]
 fn reduce(
     py: Python<'_>,
     op: &Bound<'_, PyDict>,
@@ -489,6 +498,7 @@ fn reduce(
     outs: Vec<OutSpec<'_>>,
     mask: Option<MaskSpec<'_>>,
     opts: &Bound<'_, PyDict>,
+    wmap: Option<MaskSpec<'_>>,
 ) -> PyResult<()> {
     // Everything that can run the caller's Python code (`__index__`, `__len__`, dict lookups)
     // happens first. From the first `span` on, nothing does until the kernels have finished,
@@ -502,6 +512,10 @@ fn reduce(
         Some((arrs, m_src, m_off, name, st)) => Some((arrs, Refs::parse(m_src, m_off)?, dtype(name)?, st)),
         None => None,
     };
+    let wmap_parsed = match &wmap {
+        Some((arrs, w_src, w_off, name, st)) => Some((arrs, Refs::parse(w_src, w_off)?, dtype(name)?, st)),
+        None => None,
+    };
     // At least one array is written, and each written layout has distinct elements inside its
     // array: that bounds the element count by real memory.
     if outs.iter().all(|o| o.0.is_none()) && mask.is_none() {
@@ -510,6 +524,19 @@ fn reduce(
 
     let mut reg = Regions { all: vec![] };
     let faddr = frames.place(&mut reg, &spans(&src)?, &shape, &strides, dt, 0)?;
+    // A weight map is read, like the frames (group 0): outputs may not overlap it.
+    let wmap_raw: Option<(Vec<usize>, DType, Vec<isize>)> = match wmap_parsed {
+        Some((arrs, refs, d, st)) => {
+            if refs.len() != faddr.len() {
+                return Err(PyValueError::new_err("the weight map needs one frame per input frame"));
+            }
+            if !matches!(d, DType::F32 | DType::F64) {
+                return Err(PyTypeError::new_err("the weight map holds float32 or float64"));
+            }
+            Some((refs.place(&mut reg, &spans(arrs)?, &shape, st, d, 0)?, d, st.clone()))
+        }
+        None => None,
+    };
     let mut outs_raw: Vec<(usize, DType, Vec<isize>)> = Vec::with_capacity(outs.len());
     for (j, ((arr, _, st), &d)) in outs.iter().zip(&out_dts).enumerate() {
         let addr = match arr {
@@ -553,6 +580,9 @@ fn reduce(
             outs_raw.iter().map(|(a, dtype, st)| RawOut { ptr: ptr(*a), dtype: *dtype, strides: st }).collect();
         let mptrs: Vec<*mut u8> = mask_raw.as_ref().map_or(vec![], |m| m.0.iter().map(|&a| ptr(a)).collect());
         let rm = mask_raw.as_ref().map(|m| RawMask { frames: &mptrs, dtype: m.1, strides: &m.2 });
+        let wptrs: Vec<*const u8> =
+            wmap_raw.as_ref().map_or(vec![], |w| w.0.iter().map(|&a| ptr(a) as *const u8).collect());
+        let wst = wmap_raw.as_ref().map(|w| RawStack { dtype: w.1, frames: &wptrs, shape: &shape, strides: &w.2 });
         // SAFETY: every frame layout lies inside an array of the input dtype that this call
         // references, and every output and rejection-map layout inside a writeable array of its
         // dtype; no written region overlaps a read, another written region or itself (checked
@@ -560,7 +590,13 @@ fn reduce(
         // array's memory alive and initialized, except when another thread, while the GIL is
         // released, frees it (`resize(refcheck=False)`, `__setstate__`) or writes it: that
         // breaks NumPy's own GIL-free loops (`np.sort`) the same way, and is the caller's race.
-        unsafe { reduce_raw(&stack, &op, &raw_outs, rm.as_ref(), &opts) }
+        // A weight map is checked like the frames: inside an array of its dtype, only read.
+        unsafe {
+            match &wst {
+                Some(w) => reduce_raw_weighted(&stack, w, &op, &raw_outs, &opts),
+                None => reduce_raw(&stack, &op, &raw_outs, rm.as_ref(), &opts),
+            }
+        }
     })
     .map_err(err)
 }

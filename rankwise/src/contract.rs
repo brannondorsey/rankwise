@@ -15,6 +15,7 @@ enum Who {
     Frame(usize),
     Output(usize),
     Mask(usize),
+    Weights(usize),
 }
 
 impl core::fmt::Display for Who {
@@ -23,13 +24,14 @@ impl core::fmt::Display for Who {
             Who::Frame(k) => write!(f, "input frame {k}"),
             Who::Output(j) => write!(f, "output {j}"),
             Who::Mask(k) => write!(f, "rejection-map frame {k}"),
+            Who::Weights(k) => write!(f, "weight-map frame {k}"),
         }
     }
 }
 
 impl Who {
     fn writes(self) -> bool {
-        !matches!(self, Who::Frame(_))
+        !matches!(self, Who::Frame(_) | Who::Weights(_))
     }
 }
 
@@ -46,8 +48,9 @@ struct Layout {
 }
 
 /// Panics if a written element overlaps a read element or another written element, as
-/// `job`'s collapsed layout walks them. `job` must be planned from these arguments.
-pub(crate) fn check(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) {
+/// `job`'s collapsed layout walks them. `job` must be planned from these arguments (`wmap`, a
+/// weight map, is read like the input).
+pub(crate) fn check(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>, wmap: Option<&RawStack>) {
     let sp = &job.space;
     let per_frame = sp.rows().saturating_mul(sp.npix);
     if per_frame == 0 {
@@ -55,7 +58,7 @@ pub(crate) fn check(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&
     }
     // 1. Extents, at any size. Two dense layouts whose extents meet share a byte. If no written
     //    extent meets another extent and every written layout is distinct, nothing overlaps.
-    let all = layouts(job, stack, outs, mask);
+    let all = layouts(job, stack, outs, mask, wmap);
     let mut undecided = all.iter().any(|l| l.who.writes() && !l.distinct);
     let mut by_lo: Vec<&Layout> = all.iter().collect();
     by_lo.sort_unstable_by_key(|l| l.lo);
@@ -94,6 +97,13 @@ pub(crate) fn check(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&
                 for (k, &f) in m.frames.iter().enumerate() {
                     let a = at(f.addr(), mask_off + p * sp.mask_ps);
                     elems.push((a, end(a, m.dtype.size()), Who::Mask(k)));
+                }
+            }
+            // the weight map walks the rejection map's slot of the layout
+            if let Some(w) = wmap {
+                for (k, &f) in w.frames.iter().enumerate() {
+                    let a = at(f.addr(), mask_off + p * sp.mask_ps);
+                    elems.push((a, end(a, w.dtype.size()), Who::Weights(k)));
                 }
             }
         }
@@ -135,8 +145,14 @@ fn fail(a: Who, b: Who) -> ! {
     }
 }
 
-/// Every frame, output and rejection-map frame as `job.space` walks it.
-fn layouts(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) -> Vec<Layout> {
+/// Every frame, output, rejection-map and weight-map frame as `job.space` walks it.
+fn layouts(
+    job: &Job,
+    stack: &RawStack,
+    outs: &[RawOut],
+    mask: Option<&RawMask>,
+    wmap: Option<&RawStack>,
+) -> Vec<Layout> {
     let sp = &job.space;
     // (count, byte stride) of every dimension, the row last
     let dims = |outer: &[isize], ps: isize| -> Vec<(usize, isize)> {
@@ -177,6 +193,12 @@ fn layouts(job: &Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>)
         let d = dims(&sp.outer_mask, sp.mask_ps);
         for (k, f) in m.frames.iter().enumerate() {
             all.push(layout(Who::Mask(k), f.addr(), &d, m.dtype.size()));
+        }
+    }
+    if let Some(w) = wmap {
+        let d = dims(&sp.outer_mask, sp.mask_ps);
+        for (k, f) in w.frames.iter().enumerate() {
+            all.push(layout(Who::Weights(k), f.addr(), &d, w.dtype.size()));
         }
     }
     all

@@ -27,29 +27,81 @@ pub(crate) struct Trusted<'a> {
     frames: Vec<*const u8>,
     outs: Vec<(*mut u8, DType)>,
     mask: Vec<*mut u8>,
+    /// Weight-map frames (weighted quantiles): read like the input, through the layout of the
+    /// rejection map's slot in `job.space`.
+    wmap: Vec<*const u8>,
 }
 
 impl<'a> Trusted<'a> {
-    /// Panics if the frame or output count differs from `job`'s, or a rejection map does not
-    /// have one frame per input frame.
+    /// Panics if the frame or output count differs from `job`'s, a rejection map or weight map
+    /// does not have one frame per input frame, or a weight map is given without being planned
+    /// (or planned without being given).
     ///
     /// # Safety
-    /// `job` must be planned from these same `stack`, `outs` and `mask` (its collapsed layout,
-    /// `job.space`, is what the views walk). For `'a`: every frame address in `stack` must be
-    /// valid for reads of every element that layout reaches, initialized, and not written by
-    /// anyone; every non-null output and every rejection-map frame must be valid for writes of
-    /// every element its layout reaches, overlapping no input, no other output or
-    /// rejection-map frame, and not itself (no two positions of its layout share an element),
-    /// and not otherwise accessed (no other `Trusted` of it is in use).
-    pub unsafe fn new(job: &'a Job, stack: &RawStack, outs: &[RawOut], mask: Option<&RawMask>) -> Self {
+    /// `job` must be planned from these same `stack`, `outs`, `mask` and `wmap` (its collapsed
+    /// layout, `job.space`, is what the views walk). For `'a`: every frame address in `stack`
+    /// and `wmap` must be valid for reads of every element that layout reaches, initialized,
+    /// and not written by anyone; every non-null output and every rejection-map frame must be
+    /// valid for writes of every element its layout reaches, overlapping no input or weight-map
+    /// frame, no other output or rejection-map frame, and not itself (no two positions of its
+    /// layout share an element), and not otherwise accessed (no other `Trusted` of it is in
+    /// use).
+    pub unsafe fn new(
+        job: &'a Job,
+        stack: &RawStack,
+        outs: &[RawOut],
+        mask: Option<&RawMask>,
+        wmap: Option<&RawStack>,
+    ) -> Self {
         let mask = mask.map_or(vec![], |m| m.frames.to_vec());
+        let wmap = wmap.map_or(vec![], |w| w.frames.to_vec());
         assert!(
             stack.frames.len() == job.n
                 && outs.len() == job.space.out_ps.len()
-                && (mask.is_empty() || mask.len() == job.n),
+                && (mask.is_empty() || mask.len() == job.n)
+                && (mask.is_empty() || wmap.is_empty())
+                && job.weight_map.is_some() == !wmap.is_empty()
+                && (wmap.is_empty() || wmap.len() == job.n),
             "job planned from other arguments"
         );
-        Trusted { job, frames: stack.frames.to_vec(), outs: outs.iter().map(|o| (o.ptr, o.dtype)).collect(), mask }
+        Trusted {
+            job,
+            frames: stack.frames.to_vec(),
+            outs: outs.iter().map(|o| (o.ptr, o.dtype)).collect(),
+            mask,
+            wmap,
+        }
+    }
+
+    /// Whether any weight-map element is negative (false without a weight map). Reads every
+    /// element once, through the same bounds-checked row views the kernels stage from.
+    pub fn any_negative_weight(&self) -> bool {
+        let Some(dtype) = self.job.weight_map else { return false };
+        let sp = &self.job.space;
+        const CHUNK: usize = 256;
+        let n = self.wmap.len();
+        let mut tile = vec![0f64; n * CHUNK];
+        let mut out_off = vec![0isize; self.outs.len()];
+        for row in 0..sp.rows() {
+            let (_, off) = sp.row_offsets(row, &mut out_off);
+            let rows = InRows {
+                ptrs: self.wmap.iter().map(|&f| f.wrapping_offset(off)).collect(),
+                ps: sp.mask_ps,
+                len: sp.npix,
+                dtype,
+                _job: PhantomData,
+            };
+            let mut p0 = 0;
+            while p0 < sp.npix {
+                let cnt = CHUNK.min(sp.npix - p0);
+                rows.stage(p0, cnt, &mut tile, CHUNK);
+                if tile.as_chunks::<CHUNK>().0.iter().any(|r| r[..cnt].iter().any(|&x| x < 0.0)) {
+                    return true;
+                }
+                p0 += cnt;
+            }
+        }
+        false
     }
 
     /// [`Trusted::new`] for borrowed buffers, without `unsafe`: the borrows keep every buffer
@@ -74,7 +126,8 @@ impl<'a> Trusted<'a> {
                 && job.in_dtype == T::DTYPE
                 && size_of::<T>() == job.in_dtype.size()
                 && frames.iter().all(|f| reaches(f.len(), sp.in_ps, job.in_dtype.size()))
-                && outs.len() == sp.out_ps.len(),
+                && outs.len() == sp.out_ps.len()
+                && job.weight_map.is_none(),
             "job planned for other buffers"
         );
         let outs = outs
@@ -96,7 +149,7 @@ impl<'a> Trusted<'a> {
                 m.iter_mut().map(|s| s.as_mut_ptr() as *mut u8).collect()
             }
         };
-        Trusted { job, frames: frames.iter().map(|f| f.as_ptr() as *const u8).collect(), outs, mask }
+        Trusted { job, frames: frames.iter().map(|f| f.as_ptr() as *const u8).collect(), outs, mask, wmap: vec![] }
     }
 
     /// The work queue of units `us`, from which any number of threads take units and their
@@ -128,7 +181,7 @@ pub(crate) struct Units<'a> {
 
 // SAFETY: shared, a `Units` only reads its job, its addresses and its units, and hands each
 // unit out once (an atomic counter). Views are made on the thread that takes the unit and stay
-// there (raw pointers: not `Send`); they read frames nobody writes and write only their own
+// there (raw pointers: not `Send`); they read frames (and weight maps) nobody writes and write only their own
 // unit's pixels, which no other unit's views touch (`Trusted::units` checks the units are
 // disjoint; `Trusted::new`'s contract, or `Trusted::borrowed`'s exclusive borrows and
 // one-element pixel step, that written memory overlaps nothing else). So threads
@@ -204,6 +257,14 @@ fn unit_io<'a>(mem: &Trusted<'a>, u: Unit) -> RowIo<'a> {
                 _job: PhantomData,
             })
             .collect(),
+        // the weight map walks the rejection map's slot of the layout (they never come together)
+        weights: job.weight_map.map(|dtype| InRows {
+            ptrs: mem.wmap.iter().map(|&f| f.wrapping_offset(mask_off)).collect(),
+            ps: job.space.mask_ps,
+            len,
+            dtype,
+            _job: PhantomData,
+        }),
     }
 }
 
@@ -221,9 +282,12 @@ pub(crate) struct RowIo<'a> {
     pub outs: Vec<OutRow<'a>>,
     /// One per frame (rejection map): `bool` rows (bytes 0 or 1, whatever the map's dtype).
     pub mask: Vec<OutRow<'a>>,
+    /// The same row of every weight-map frame (weighted quantiles with one weight per value).
+    pub weights: Option<InRows<'a>>,
 }
 
-/// The same row of every input frame: `len` elements of `dtype`, `ps` bytes apart.
+/// The same row of every input (or weight-map) frame: `len` elements of `dtype`, `ps` bytes
+/// apart.
 pub(crate) struct InRows<'a> {
     ptrs: Vec<*const u8>,
     ps: isize,

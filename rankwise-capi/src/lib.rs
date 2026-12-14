@@ -9,8 +9,8 @@
 #![allow(non_camel_case_types, clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use rankwise::{
-    presets, reduce_raw, ArgRank, Center, Clip, Combine, DType, Error, NanPolicy, Normalize, Op, Options, Precision,
-    QForm, QuantileMethod, QuantileSpec, RawMask, RawOut, RawStack, Spread,
+    presets, reduce_raw, reduce_raw_weighted, ArgRank, Center, Clip, Combine, DType, Error, NanPolicy, Normalize, Op,
+    Options, Precision, QForm, QuantileMethod, QuantileSpec, RawMask, RawOut, RawStack, Spread, WeightedQuantileSpec,
 };
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -149,6 +149,22 @@ unsafe fn run(
     mask: Option<*const *mut u8>,
     o: &Options,
 ) -> rw_status {
+    run_weighted(dtype, frames, n, npix, op, outs, mask, None, o)
+}
+
+/// [`run`], with a weight map: `n` frames of `npix` contiguous values of `wmap.1`, read like
+/// the input (weighted quantiles).
+unsafe fn run_weighted(
+    dtype: DType,
+    frames: *const *const u8,
+    n: usize,
+    npix: usize,
+    op: &Op,
+    outs: &[(*mut u8, DType)],
+    mask: Option<*const *mut u8>,
+    wmap: Option<(*const *const u8, DType)>,
+    o: &Options,
+) -> rw_status {
     if frames.is_null() {
         return rw_status::RW_ERR_NULL;
     }
@@ -179,10 +195,24 @@ unsafe fn run(
         }
         _ => None,
     };
-    // Every region here is contiguous: refuse a write region that overlaps a frame or an
-    // earlier write region (threads read frames while others write outputs).
+    let wfr: &[*const u8] = match wmap {
+        Some((w, _)) if w.is_null() => return rw_status::RW_ERR_NULL,
+        Some((w, _)) => std::slice::from_raw_parts(w, n),
+        None => &[],
+    };
+    if wfr.iter().any(|p| p.is_null()) {
+        return rw_status::RW_ERR_NULL;
+    }
+    let wstr = [wmap.map_or(0, |(_, d)| d.size() as isize)];
+    let wst = wmap.map(|(_, d)| RawStack { dtype: d, frames: wfr, shape: &shape, strides: &wstr });
+    // Every region here is contiguous: refuse a write region that overlaps a frame (or a
+    // weight-map frame) or an earlier write region (threads read frames while others write
+    // outputs).
     let span = |p: *const u8, bytes: usize| (p as usize, (p as usize).wrapping_add(bytes));
-    let reads: Vec<(usize, usize)> = fr.iter().map(|&p| span(p, npix * dtype.size())).collect();
+    let mut reads: Vec<(usize, usize)> = fr.iter().map(|&p| span(p, npix * dtype.size())).collect();
+    if let Some((_, d)) = wmap {
+        reads.extend(wfr.iter().map(|&p| span(p, npix * d.size())));
+    }
     let mut writes: Vec<(usize, usize)> = Vec::new();
     let mask_frames = mref.map_or(&[][..], |m| m.frames);
     let regions = outs.iter().filter(|(p, _)| !p.is_null()).map(|&(p, d)| span(p, npix * d.size()));
@@ -192,7 +222,11 @@ unsafe fn run(
         }
         writes.push(w);
     }
-    match reduce_raw(&stack, op, &raw, mref, o) {
+    let r = match &wst {
+        Some(w) => reduce_raw_weighted(&stack, w, op, &raw, o),
+        None => reduce_raw(&stack, op, &raw, mref, o),
+    };
+    match r {
         Ok(()) => rw_status::RW_OK,
         Err(e) => status(e),
     }
@@ -491,6 +525,53 @@ pub unsafe extern "C" fn rw_quantile_f32_f64(
     })
 }
 
+/// Weighted quantiles of float32 frames into float32 outputs:
+/// `np.quantile(stack, [q...], axis=0, method="inverted_cdf", weights=w)` (`np.nanquantile`
+/// when `nan_omit` != 0). The weighted median is `q = 0.5`.
+///
+/// Give exactly one of `weights` (`n` doubles, one per frame) and `weight_frames` (`n`
+/// pointers to `npix` floats, one weight per value). Weights must be non-negative; a pixel
+/// whose weights total zero, inf or NaN returns `RW_ERR_PARAM` after every output is written.
+#[no_mangle]
+pub unsafe extern "C" fn rw_weighted_quantile_f32(
+    frames: *const *const f32,
+    n: usize,
+    npix: usize,
+    weights: *const f64,
+    weight_frames: *const *const f32,
+    q: *const f64,
+    nq: usize,
+    nan_omit: i32,
+    outs: *const *mut f32,
+) -> rw_status {
+    guarded(|| {
+        if q.is_null() || outs.is_null() || frames.is_null() {
+            return rw_status::RW_ERR_NULL;
+        }
+        if weights.is_null() == weight_frames.is_null() {
+            return rw_status::RW_ERR_PARAM;
+        }
+        if n == 0 || n > RW_MAX_FRAMES {
+            return rw_status::RW_ERR_DEPTH;
+        }
+        let qs = std::slice::from_raw_parts(q, nq).to_vec();
+        let os = std::slice::from_raw_parts(outs, nq);
+        if os.iter().any(|p| p.is_null()) {
+            return rw_status::RW_ERR_NULL;
+        }
+        let op = Op::WeightedQuantile(WeightedQuantileSpec::new(qs));
+        let nan = if nan_omit != 0 { NanPolicy::Omit } else { NanPolicy::Propagate };
+        let mut o = opts(nan, None);
+        let outs: Vec<(*mut u8, DType)> = os.iter().map(|&p| (p as *mut u8, DType::F32)).collect();
+        if weight_frames.is_null() {
+            o.weights = Some(std::slice::from_raw_parts(weights, n).to_vec());
+            return run(DType::F32, frames as _, n, npix, &op, &outs, None, &o);
+        }
+        let wmap = Some((weight_frames as *const *const u8, DType::F32));
+        run_weighted(DType::F32, frames as _, n, npix, &op, &outs, None, wmap, &o)
+    })
+}
+
 /// `np.sort(stack, axis=0)[ranks]` for float32 frames, one output per rank (NaN sorts last).
 #[no_mangle]
 pub unsafe extern "C" fn rw_select_ranks_f32(
@@ -786,5 +867,86 @@ mod tests {
             rw_clip_combine_f32(ptrs.as_ptr(), 9, 33, &c, &params, out.as_mut_ptr(), null, null, core::ptr::null())
         };
         assert_eq!(s, rw_status::RW_ERR_PARAM);
+    }
+
+    #[test]
+    fn weighted_quantile() {
+        let frames: Vec<Vec<f32>> = (0..5).map(|k| vec![k as f32; 7]).collect();
+        let ptrs: Vec<*const f32> = frames.iter().map(|f| f.as_ptr()).collect();
+        let mut out = vec![0f32; 7];
+        let outs = [out.as_mut_ptr()];
+        let q = [0.5f64];
+        let w = [1.0, 1.0, 1.0, 1.0, 10.0];
+        let s = unsafe {
+            rw_weighted_quantile_f32(
+                ptrs.as_ptr(),
+                5,
+                7,
+                w.as_ptr(),
+                core::ptr::null(),
+                q.as_ptr(),
+                1,
+                0,
+                outs.as_ptr(),
+            )
+        };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(out, vec![4.0; 7]);
+        // a weight map that favours frame 1 everywhere
+        let wm: Vec<Vec<f32>> = (0..5).map(|k| vec![if k == 1 { 9.0 } else { 1.0 }; 7]).collect();
+        let wp: Vec<*const f32> = wm.iter().map(|f| f.as_ptr()).collect();
+        let s = unsafe {
+            rw_weighted_quantile_f32(
+                ptrs.as_ptr(),
+                5,
+                7,
+                core::ptr::null(),
+                wp.as_ptr(),
+                q.as_ptr(),
+                1,
+                0,
+                outs.as_ptr(),
+            )
+        };
+        assert_eq!(s, rw_status::RW_OK);
+        assert_eq!(out, vec![1.0; 7]);
+        let z = [0.0; 5];
+        let s = unsafe {
+            rw_weighted_quantile_f32(
+                ptrs.as_ptr(),
+                5,
+                7,
+                z.as_ptr(),
+                core::ptr::null(),
+                q.as_ptr(),
+                1,
+                0,
+                outs.as_ptr(),
+            )
+        };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        let s = unsafe {
+            rw_weighted_quantile_f32(ptrs.as_ptr(), 5, 7, w.as_ptr(), wp.as_ptr(), q.as_ptr(), 1, 0, outs.as_ptr())
+        };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        // an output inside a weight-map frame is refused before anything runs
+        let mut wm2 = wm.clone();
+        let wp2: Vec<*const f32> = wm2.iter().map(|f| f.as_ptr()).collect();
+        let into_weights = [wm2[2].as_mut_ptr()];
+        let s = unsafe {
+            rw_weighted_quantile_f32(
+                ptrs.as_ptr(),
+                5,
+                7,
+                core::ptr::null(),
+                wp2.as_ptr(),
+                q.as_ptr(),
+                1,
+                0,
+                into_weights.as_ptr(),
+            )
+        };
+        assert_eq!(s, rw_status::RW_ERR_PARAM);
+        assert_eq!(wm2[2], vec![1.0; 7]);
     }
 }

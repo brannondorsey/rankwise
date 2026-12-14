@@ -9,6 +9,7 @@ use crate::rows::{Frames, OutRow, RowIo};
 use crate::simd::pair::Pair;
 use crate::simd::{lanes, lanes_mut, Element, FVector, Isa, Lanes, Mask, Rows, Vector};
 use crate::spec::{ArgRank, DType};
+use crate::wquant::{Scratch as WScratch, WBlk, Weights};
 use core::any::{Any, TypeId};
 
 /// "No index" marker that every sort dtype represents exactly.
@@ -31,16 +32,53 @@ pub(crate) enum Missing {
 /// Per-operation data the epilogues need.
 #[derive(Debug, Clone)]
 pub(crate) enum Kern {
-    Select { ranks: Vec<usize> },
-    Median { omit: bool },
-    Quantile { tabs: Vec<Vec<QIdx>>, lerp: Lerp, omit: bool },
-    Iqr { tlo: Vec<(usize, usize, f64)>, thi: Vec<(usize, usize, f64)>, sp: ScipyLinear, scale: f64, omit: bool },
-    Mad { scale: f64, omit: bool },
-    TrimMean { lo: usize, hi: usize, p: f64, omit: bool },
-    MinMax { which: u8, omit: bool },
-    Arg { max: bool, omit: bool },
-    ArgRank { rank: ArgRank, omit: bool },
+    Select {
+        ranks: Vec<usize>,
+    },
+    Median {
+        omit: bool,
+    },
+    Quantile {
+        tabs: Vec<Vec<QIdx>>,
+        lerp: Lerp,
+        omit: bool,
+    },
+    Iqr {
+        tlo: Vec<(usize, usize, f64)>,
+        thi: Vec<(usize, usize, f64)>,
+        sp: ScipyLinear,
+        scale: f64,
+        omit: bool,
+    },
+    Mad {
+        scale: f64,
+        omit: bool,
+    },
+    TrimMean {
+        lo: usize,
+        hi: usize,
+        p: f64,
+        omit: bool,
+    },
+    MinMax {
+        which: u8,
+        omit: bool,
+    },
+    Arg {
+        max: bool,
+        omit: bool,
+    },
+    ArgRank {
+        rank: ArgRank,
+        omit: bool,
+    },
     Clip(crate::clip::ClipPlan),
+    /// Weighted quantiles (`wquant.rs`); `qs` already rounded to the comparison dtype.
+    WQuantile {
+        qs: Vec<f64>,
+        f32cmp: bool,
+        omit: bool,
+    },
 }
 
 impl Kern {
@@ -53,6 +91,8 @@ impl Kern {
         match self {
             Kern::ArgRank { .. } => true,
             Kern::Clip(c) => c.needs_raw(),
+            // which frames were missing, to sort them after every valid value
+            Kern::WQuantile { omit, .. } => *omit,
             _ => false,
         }
     }
@@ -68,7 +108,7 @@ impl Kern {
             | Kern::TrimMean { omit, .. } => *omit,
             Kern::Mad { .. } => true,
             Kern::ArgRank { rank, omit } => *omit || matches!(rank, ArgRank::Median),
-            Kern::Clip(_) => true,
+            Kern::Clip(_) | Kern::WQuantile { .. } => true,
             Kern::MinMax { .. } | Kern::Arg { .. } => false,
         }
     }
@@ -88,6 +128,17 @@ pub(crate) struct Job {
     /// it into NaN before `x * scale + offset` can make it look like data.
     pub stage_nodata: Option<u16>,
     pub norm: Option<(Vec<f64>, Vec<f64>)>,
+    /// One weight per frame (clipped means, weighted quantiles).
+    pub weights: Option<Vec<f64>>,
+    /// dtype of the weight map (weighted quantiles with one weight per value). Its frames are
+    /// laid out like the input, in the rejection map's slot of `space` (the two never come
+    /// together), and are staged with the data as float64.
+    pub weight_map: Option<DType>,
+    /// Full sorting network for `(value, frame)` pairs (weighted quantiles).
+    pub net_pairs: Option<std::sync::Arc<crate::net::Comparators>>,
+    /// Set by a weighted block whose weights total zero, inf or NaN (NumPy raises; the call
+    /// returns an error once every output is written).
+    pub bad_weights: std::sync::atomic::AtomicBool,
     pub kern: Kern,
     pub net_fast: NetPlan,
     pub net_full: NetPlan,
@@ -365,7 +416,7 @@ fn np_mid<E: Element>(a: E, b: E) -> f64 {
 /// integer data (in every output when the sort dtype is integer; in integer outputs when
 /// normalization widened it to float), NaN otherwise.
 #[inline(always)]
-fn fill_value(job: &Job, out: DType) -> f64 {
+pub(crate) fn fill_value(job: &Job, out: DType) -> f64 {
     match (job.missing, job.stage_nodata) {
         (Missing::NoData(v), _) if !job.sdt.is_float() => v as f64,
         (_, Some(v)) if !out.is_float() => v as f64,
@@ -447,8 +498,12 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
         // Large enough that each frame's copy streams a long run from memory (the hardware
         // prefetcher ramps up once per run), small enough that the tile stays in L2.
         let budget = tile_budget();
-        let target = budget / (n * esz).max(1);
-        ((target / l).max(1) * l).min(16384).max(l)
+        // a weight map is staged with the data, as float64
+        let per = esz + if job.weight_map.is_some() { 8 } else { 0 };
+        let target = budget / (n * per).max(1);
+        // ... and no larger than the unit: a unit can be one short row, and many short rows
+        // would each allocate and clear a full tile
+        ((target / l).max(1) * l).min(16384).max(l).min((u.p1 - u.p0).div_ceil(l) * l)
     } else {
         u.p1 - u.p0
     };
@@ -456,6 +511,10 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
     // stride), and the tile is vector-aligned, so tile loads never split a cache line.
     let ts = tile_px.div_ceil(l) * l + if job.staged { l.max(64 / esz) } else { 0 };
     let mut tile: Vec<S> = if job.staged { vec![zero; n * ts / l] } else { vec![] };
+    // Weight map tile: n rows of `ts` float64 weights, staged with the data (reading the map's
+    // frames in place would double the concurrent streams).
+    let mut wtile: Vec<f64> = if job.weight_map.is_some() { vec![0.0; n * ts] } else { vec![] };
+    let mut wsc = matches!(job.kern, Kern::WQuantile { .. }).then(|| WScratch::<S>::new(t, n, io.outs.len()));
     let mut scratch = Scratch::<A>::new();
     let mut pad = [S::E::ZERO; MAXL];
 
@@ -493,6 +552,9 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
         let cnt = t1 - t0;
         if job.staged {
             io.frames.stage(t0, cnt, lanes_mut(&mut tile), ts);
+            if let Some(w) = &io.weights {
+                w.stage(t0, cnt, &mut wtile, ts);
+            }
             if let Some(v) = job.stage_nodata {
                 // Every uint16 value is exact in the float sort dtype, so equality finds the marker.
                 let (nd, nan) = (S::E::from_f64(v as f64), S::E::from_f64(f64::NAN));
@@ -592,6 +654,16 @@ fn run_unit_in<A: Arch, S: SortVec<Token = A::Token>, const SKEW: bool>(
             } else {
                 S::splat(t, S::E::from_usize(n))
             };
+            if let Some(wsc) = wsc.as_mut() {
+                let w = match &job.weights {
+                    Some(f) if wtile.is_empty() => Weights::Frames(f),
+                    _ => Weights::Map { tile: &wtile, ts, off: b },
+                };
+                let wb = WBlk { buf: bp, raw: &raw, m, any_missing, lanes, p: blk_p, outs: &io.outs, w };
+                S::wquant::<A>(t, job, wb, wsc);
+                b += lanes;
+                continue;
+            }
             let plan = if any_missing && job.kern.per_lane_ranks() { &job.net_full } else { &job.net_fast };
             S::apply_net(t, bp, plan);
             let blk = Blk { buf: &bp[..n], raw: &raw, m, any_missing, lanes, p: blk_p, outs: &io.outs, mask: &io.mask };
@@ -1023,7 +1095,7 @@ fn epilogue<A: Arch, S: SortVec<Token = A::Token>>(job: &Job, blk: &Blk<S>, sc: 
             blk.outs[0].put(blk.p, &vals, lanes);
         }
         Kern::Clip(plan) => S::clip::<A>(blk.m.token(), job, plan, blk, sc),
-        Kern::MinMax { .. } | Kern::Arg { .. } => unreachable!(),
+        Kern::MinMax { .. } | Kern::Arg { .. } | Kern::WQuantile { .. } => unreachable!(),
     }
 }
 

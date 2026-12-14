@@ -152,6 +152,10 @@ shared("an output that shares memory with the input is refused", (rw) => {
 shared("errors carry a kind and leave the instance usable", async (rw) => {
   const x = frames(5, 10, (k, i) => k + i);
   assert.throws(() => rw.quantile(x, 1.5), RangeError);
+  // weights would otherwise be dropped, giving the unweighted quantile
+  for (const f of ["quantile", "nanquantile", "percentile", "nanpercentile"]) {
+    assert.throws(() => rw[f](x, 0.5, { method: "inverted_cdf", weights: [1, 1, 1, 1, 9] }), /not in the JavaScript/);
+  }
   assert.throws(() => rw.median(new Int16Array(10)), TypeError);
   assert.throws(() => rw.median([new Float32Array(3), new Float32Array(4)]), RangeError);
   assert.throws(() => rw.median(new Float32Array(12), { shape: [3, 5] }), RangeError);
