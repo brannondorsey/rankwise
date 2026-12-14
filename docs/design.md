@@ -74,8 +74,9 @@ Min, max, range and argmin/argmax skip the network: they are one streaming pass.
   the network to a tournament the way Batcher's comparator-level pruning does for the minimum
   (and, at a power of two, the maximum), so those two keep the hybrid network (2–2.7× faster
   there); every other rank set leaves Batcher within 1.4× of the deep network's comparators.
-  Against the hybrid network this is about 1.5–2× faster from
-  1,024 to 16,384 frames (bitonic has ~15% more comparators, but they run from registers); the
+  Against the hybrid network (forced with `RANKWISE_DEEP_NET=65535`) the median is about 1.3×
+  faster at 1,024 frames and 1.4–1.8× from 2,048 to 16,384 (bitonic has ~15% more
+  comparators, but they run from registers); the
   crossover measured between 768 and 900 frames. On AVX2 (16 registers, groups of 8) the
   hybrid won at every depth tried up to 2,400 frames, so AVX2, NEON (unmeasured) and the
   portable fallback keep the hybrid network at every depth. `RANKWISE_DEEP_NET` (a frame

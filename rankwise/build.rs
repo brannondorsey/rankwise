@@ -73,7 +73,8 @@ fn main() {
     wires();
 }
 
-/// Largest network the interpreter runs: `MAX_FRAMES` wires (checked in `net.rs`).
+/// Widest enum wire type. Interpreted networks with more wires (up to `MAX_FRAMES`) use `u16`
+/// wires masked to the buffer instead (`Wired` in `net.rs`).
 const MAX_WIRES: usize = 512;
 
 /// Emits one wire type per power of two P up to `MAX_WIRES`: a fieldless enum with exactly P

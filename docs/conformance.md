@@ -8,7 +8,7 @@ NumPy 2.5.3, SciPy 1.18.1 and astropy 8.0.2 (`conformance/requirements.txt`).
 ```bash
 pip install -r conformance/requirements.txt
 maturin build --release -m rankwise-py/Cargo.toml -o dist && pip install --find-links dist rankwise
-python -m pytest conformance -q          # 1,178 tests, about a minute
+python -m pytest conformance -q          # 1,349 tests, about a minute
 ```
 
 ## What is checked
@@ -28,8 +28,8 @@ python -m pytest conformance -q          # 1,178 tests, about a minute
 | C ABI | the Python package on the same data | identical | ✅ |
 
 The matrix: every stack depth 1–17 plus 31–33, 63–65, 127–129, 255, 256, 511 and 512, and
-deep stacks of 513, 1000, 1024, 1025, 2049 and 4096 (`test_deep.py`; the Rust oracle also runs
-65,535); pixel
+deep stacks of 513, 1000, 1024, 1025, 2049 and 4096 (`test_deep.py`, plus uint16 indices,
+ranks and `nodata` medians at 65,535; the Rust oracle also runs 65,535); pixel
 counts that leave partial vectors (1, 7, 15, 16, 17, 33, 1001); float32, float64 and uint16
 (uint8 is widened); frame lists, memory-mapped files, every axis, negative, odd and
 power-of-two strides (direct, skewed and staged reads), Fortran order; NaN densities from none to whole all-NaN slices, ±inf,

@@ -8,8 +8,8 @@
   evenly into passes of at most four, and a pass of `r` layers loads groups of 2^r wires (8 or
   16), runs its layers on them in registers and stores them back, so the buffer is read once
   per three or four layers instead of twice per comparator. Rank pruning works per group;
-  selecting only the minimum (or the maximum) keeps the hybrid network, whose pruned form is
-  a tournament.
+  selecting only the minimum (or, at a power of two, the maximum) keeps the hybrid network,
+  whose pruned form is a tournament.
 * Memory at depth: the network cache is capped at 64 MiB (a 65,535-frame network is 27 MB;
   rank sets varied in a loop grew it to gigabytes), quantile tables per count of valid
   values are built only up to 8 MiB and computed per lane beyond, and `Staging::Skew` uses a
