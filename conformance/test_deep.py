@@ -67,6 +67,19 @@ def test_scipy_and_astropy(isa, n):
     assert np.isfinite(out).all()
 
 
+def test_deepest_uint16_indices(isa):
+    # frame indices up to 65,534 and counts up to 65,535 ride in uint16 lanes
+    n = rw.MAX_FRAMES
+    x = np.random.default_rng(3).integers(100, 1000, (n, 5)).astype(np.uint16)
+    x[-1, 0], x[-1, 1], x[-1, 2] = 5000, 0, 7
+    identical(rw.argmax(x, axis=0), np.argmax(x, axis=0))
+    identical(rw.argmin(x, axis=0), np.argmin(x, axis=0))
+    identical(rw.argmedian(x, axis=0), np.argsort(x, axis=0, kind="stable")[(n - 1) // 2])
+    identical(rw.select_ranks(x, [0, n // 2, n - 1], axis=0), np.sort(x, axis=0)[[0, n // 2, n - 1]])
+    nan = np.where(x == 7, np.nan, x.astype(np.float64))
+    identical(rw.median(x, axis=0, nodata=7), np.nanmedian(nan, axis=0))
+
+
 def test_limits():
     assert rw.MAX_FRAMES == 65535
     x = np.zeros((rw.MAX_FRAMES, 2), np.uint16)

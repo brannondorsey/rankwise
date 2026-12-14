@@ -636,6 +636,59 @@ fn deepest_stack() {
 }
 
 #[test]
+fn deepest_stack_uint16_indices_and_counts() {
+    // MAX_FRAMES uint16 frames: frame indices reach 65,534, next to the "no index" marker, and
+    // counts of valid values reach 65,535, both carried in uint16 lanes
+    let (n, npix, nd) = (MAX_FRAMES, 9, 7u16);
+    let mut r = Rng(23);
+    let mut u: Vec<Vec<u16>> = (0..n).map(|_| (0..npix).map(|_| 100 + (r.next() % 900) as u16).collect()).collect();
+    for p in 0..npix {
+        match p % 3 {
+            0 => u[n - 1][p] = 5000, // the unique maximum in the last frame
+            1 => u[n - 1][p] = 0,    // the unique minimum in the last frame
+            _ => {}
+        }
+    }
+    u[n - 1][2] = nd; // pixel 2: the last frame is missing
+    u[0][5] = 65535; // the integer maximum, which missing values also sort as
+    let views: Vec<&[u16]> = u.iter().map(|v| v.as_slice()).collect();
+    let run = |op: &Op, opts: &Options| {
+        let mut out = vec![0i64; npix];
+        reduce_frames(&views, op, &mut [Out::I64(&mut out)], None, opts).unwrap();
+        out
+    };
+    let ranks = [0, n / 2, n - 1];
+    for &isa in &isas() {
+        let all = Options { isa: Some(isa), ..Default::default() };
+        let omit = Options { isa: Some(isa), nodata: Some(nd as f64), ..Default::default() };
+        let amax = run(&Op::ArgMax, &all);
+        let amin = run(&Op::ArgMin, &all);
+        let arank: Vec<Vec<i64>> = ranks.iter().map(|&k| run(&Op::ArgRank(ArgRank::Fixed(k)), &all)).collect();
+        let amed = run(&Op::ArgRank(ArgRank::Median), &omit);
+        let mut med = vec![0f64; npix];
+        reduce_frames(&views, &Op::Median, &mut [Out::F64(&mut med)], None, &omit).unwrap();
+        for p in 0..npix {
+            let c: Vec<u16> = u.iter().map(|f| f[p]).collect();
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by_key(|&k| c[k]); // stable, as np.argsort(kind="stable")
+            assert_eq!(amax[p] as usize, (0..n).rev().max_by_key(|&k| c[k]).unwrap(), "{isa} argmax p={p}");
+            assert_eq!(amin[p] as usize, (0..n).min_by_key(|&k| c[k]).unwrap(), "{isa} argmin p={p}");
+            for (j, &k) in ranks.iter().enumerate() {
+                assert_eq!(arank[j][p] as usize, order[k], "{isa} argrank {k} p={p}");
+            }
+            // nodata: valid values in frame order, missing ones last
+            let valid: Vec<usize> = order.iter().copied().filter(|&k| c[k] != nd).collect();
+            let m = valid.len();
+            assert_eq!(m, if p == 2 { n - 1 } else { n });
+            assert_eq!(amed[p] as usize, valid[(m - 1) / 2], "{isa} nodata argmedian p={p}");
+            let want = (c[valid[(m - 1) / 2]] as f64 + c[valid[m / 2]] as f64) * 0.5;
+            assert_eq!(med[p], want, "{isa} nodata median p={p}");
+        }
+        assert_eq!((amax[0], amin[1]), ((n - 1) as i64, (n - 1) as i64), "{isa}");
+    }
+}
+
+#[test]
 fn deep_stack_memory_paths() {
     // Past 2^18 table entries, quantile indices are computed per lane: same results as tables.
     let n = 1000;
